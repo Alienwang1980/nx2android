@@ -505,10 +505,37 @@ static void thr_bt(thr_t *t) {
         // Threads not waiting in a system call (running guest code, possibly spinning on a condition): print every general register x0–x28, plus 128 bytes of the memory pointed to by each of x19 / x20.
         // A thread spinning on a condition is told apart by its callee-saved registers (often the object it waits on) and the memory they point to; a loop that never ends
         // (a count or an end pointer gone wrong) by the scratch registers x0–x18 that leaf loops keep their counters and pointers in
-        if (t->wkind == 0) { char rl[900]; int q = snprintf(rl, sizeof rl, "[dm]   %#x registers pc=", t->handle); uint64_t pc = __darwin_arm_thread_state64_get_pc(st); module_t *pm = module_of((void *)pc);
-            q += pm ? snprintf(rl + q, sizeof rl - q, "%s+%#llx", pm->name, pc - (uint64_t)pm->base) : snprintf(rl + q, sizeof rl - q, "%#llx", pc);
+        if (t->wkind == 0) { char rl[900]; int q = snprintf(rl, sizeof rl, "[dm]   %#x registers pc=", t->handle); uint64_t pc = __darwin_arm_thread_state64_get_pc(st); char pcname[192];
+            crash_addr_str(pcname, sizeof pcname, pc);   // resolves host libraries too (dladdr), not just guest modules: a stuck host stub prints libdmhost.so+0x…
+            q += snprintf(rl + q, sizeof rl - q, "%s", pcname);
+            { char ln[192]; crash_addr_str(ln, sizeof ln, __darwin_arm_thread_state64_get_lr(st));   // the call site that reached the host: the guest init entry that waits on the futex
+              q += snprintf(rl + q, sizeof rl - q, " lr=%s", ln); }
             for (int i = 0; i <= 28; i++) q += snprintf(rl + q, sizeof rl - q, " x%d=%#llx", i, st.__x[i]);
             fprintf(stderr, "%s\n", rl);
+            for (int k = 0; k < 7; k++) { static const int mi[7] = {0, 15, 16, 17, 24, 27, 28};   // x0: the futex word being waited on; x16/x17: a host jump-table slot and the code it branched to; x15/x24/x27/x28: the call's fixed operands
+                uint64_t a = st.__x[mi[k]], w[6]; vm_size_t got = 0;
+                if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) continue;
+                fprintf(stderr, "[dm]   %#x *x%d:", t->handle, mi[k]);
+                for (int j = 0; j < 6; j++) { char b[192]; crash_addr_str(b, sizeof b, w[j]); fprintf(stderr, " %s", b); }
+                fputc('\n', stderr); }
+            { uint64_t a = st.__x[16], w[16]; vm_size_t got = 0;   // the whole host jump table: which slot the game's futex came in through
+              if (a >= 0x100000000ull && !(a & 7) && vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) == KERN_SUCCESS && got == sizeof w) {
+                fprintf(stderr, "[dm]   %#x *x16[16]:", t->handle);
+                for (int j = 0; j < 16; j++) { char b[192]; crash_addr_str(b, sizeof b, w[j]); fprintf(stderr, " %s", b); }
+                fputc('\n', stderr); } }
+            { static const int ri[5] = {16, 17, 0, 18, 24}; char b[192];   // who owns the table, the shim, the futex word, the TLS, x24
+              fprintf(stderr, "[dm]   %#x resolve:", t->handle);
+              for (int k = 0; k < 5; k++) { crash_addr_str(b, sizeof b, st.__x[ri[k]]); fprintf(stderr, " x%d=%s", ri[k], b); }
+              fputc('\n', stderr); }
+            { FILE *mf = fopen("/proc/self/maps", "r"); char ml[512]; int n = 0;   // the jump table and the shim sit at fixed addresses across processes: which mapping owns them
+              fprintf(stderr, "[dm]   %#x maps:\n", t->handle);
+              while (mf && fgets(ml, sizeof ml, mf) && n < 400) { n++; if (strstr(ml, "727") || n % 8 == 0) { ml[strcspn(ml, "\n")] = 0; fprintf(stderr, "[dm]   map: %s\n", ml); } }
+              if (mf) fclose(mf); }
+            { uint64_t sp = __darwin_arm_thread_state64_get_sp(st), w[16]; vm_size_t got = 0;   // futex()'s frame: [sp+8] is its saved lr = the guest call site that reached the host
+              fprintf(stderr, "[dm]   %#x *sp:", t->handle);
+              if (sp < 0x100000000ull || (sp & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)sp, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) fprintf(stderr, " unreadable");
+              else for (int j = 0; j < 16; j++) { char b[192]; crash_addr_str(b, sizeof b, w[j]); fprintf(stderr, " %s", b); }
+              fputc('\n', stderr); }
             for (int i = 19; i <= 20; i++) { uint8_t raw[128]; vm_size_t g = 0; uint64_t a = st.__x[i];
                 if (a < 0x100000000ull || vm_read_overwrite(mach_task_self(), a, sizeof raw, (vm_address_t)raw, &g) || g != sizeof raw) continue;
                 char hx[420]; int h = 0; for (int k = 0; k < 128; k += 4) h += snprintf(hx + h, sizeof hx - h, "%08x ", *(uint32_t *)(raw + k));
