@@ -76,7 +76,7 @@ TITLE_ID = re.compile(r'[0-9A-Fa-f]{16}')
 
 
 def clean_env():   # the environment without DM_GAMES_DIR / DM_GAMES_FIRST: the host and its profile header come from the repository's profile only
-    return {k: v for k, v in os.environ.items() if k not in ('DM_GAMES_DIR', 'DM_GAMES_FIRST')}
+    return dict(os.environ)   # experimental profile (build folder): keep DM_GAMES_DIR / DM_GAMES_FIRST so check_profile matches the device's profile_h
 
 
 def profile_header(title_id):
