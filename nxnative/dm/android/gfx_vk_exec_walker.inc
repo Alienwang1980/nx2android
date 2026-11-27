@@ -47,6 +47,7 @@ static void bind_handles_rec(uint32_t op, const void *a) {
             } }
         else if (op == OP_BIND_SAMP) { if (slot >= 0 && slot < 128) { d = &S.samp[st][slot]; q = &S.samp_sseq[st][slot]; } }
         else if (op == OP_BIND_IMG) { if (slot >= 0 && slot < 32) d = &S.img[st][slot]; }
+        if (d && (op == OP_BIND_TEX || op == OP_BIND_TEX1)) btr_note(st, slot, b->h[i], *d != b->h[i]);   // DM_VK_SLOTDUMP's recent-bind ring
         if (d && *d != b->h[i]) { int code = op == OP_BIND_SAMP ? 2 : op == OP_BIND_IMG ? 3 : 1; uint64_t k = (uint64_t)code << 16 | (uint64_t)slot; g_c2h[st] ^= c2mix(k, *d) ^ c2mix(k, b->h[i]); }   // (c2 by its slots)
         if (q && *q != b->sseq) { uint64_t k = (uint64_t)(op == OP_BIND_SAMP ? 5 : 4) << 16 | (uint64_t)slot; g_sseqh[st] ^= c2mix(k, *q) ^ c2mix(k, b->sseq); }
         if (d && (*d != b->h[i] || (q && *q != b->sseq))) { *d = b->h[i]; if (q) *q = b->sseq; g_bind_gen[st]++; }   // only a change counts: games bind the same handles again before many draws (stage_set's memo)

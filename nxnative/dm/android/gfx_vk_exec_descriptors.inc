@@ -584,6 +584,22 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
                 { static int alt1px = -1; if (alt1px < 0) { const char *e = getenv("DM_VK_X_ALT1PX"); alt1px = e && atoi(e); }
                   if (alt1px && alt >= 0 && alt < 256 && (h & 0xfffff)) { const view_t *v1 = NULL; const tex_t *t1 = NULL;
                       if (vk_tex_by_id((int)(h & 0xfffff), &v1, &t1) && t1 && t1->d.width * t1->d.height == 1) is1px = 1; } }
+                int padslot = 0, pad_to = 0;   // DM_VK_X_PADSLOT=<hex shader key>:<slot>: a 1x1 texture bound in this shader's slot is read from <slot> instead (MudRunner: white vegetation pads, engine binds the real atlas to another c2 slot)
+                { static int on = -1; static uint64_t pk; static int pto;
+                  if (on < 0) { on = 0; const char *e = getenv("DM_VK_X_PADSLOT");
+                      if (e && *e) { pk = strtoull(e, NULL, 16); const char *c = strchr(e, ':'); if (c) { pto = atoi(c + 1); on = pto > 0 && pto < 256; } } }
+                  if (on && st != 0 && S.sh[st] && S.sh[st]->key == pk && (h & 0xfffff)) { const view_t *v1 = NULL; const tex_t *t1 = NULL;
+                      if (vk_tex_by_id((int)(h & 0xfffff), &v1, &t1) && t1 && t1->d.width * t1->d.height == 1) { padslot = 1; pad_to = pto; } } }
+                if (padslot) {
+                    uint64_t h6 = vk_tex_slot_handle(S.tex[st], S.img[st], (unsigned)pad_to);
+                    if (h6 & 0xfffff) {
+                        static uint64_t seen6[32]; static int n6; uint64_t sk6 = (S.sh[st]->key ^ ((uint64_t)(uint16_t)b->binding << 48));
+                        int dup6 = 0; for (int i_ = 0; i_ < n6; i_++) if (seen6[i_] == sk6) dup6 = 1;
+                        if (!dup6 && n6 < 32) { seen6[n6++] = sk6;
+                            VKLOG("padslot: stage %d shader %016llx binding %d: slot %d holds a 1x1 texture, reading slot %d (handle %#llx)", st, (unsigned long long)S.sh[st]->key, (int)b->binding, (int)b->reg, pad_to, (unsigned long long)h6); }
+                        h = h6; alt_slot = pad_to; is1px = 0;
+                    }
+                }
                 if (is1px) { static uint64_t seen1[64]; static int n1; uint64_t sk1 = (S.sh[st] ? S.sh[st]->key : 0) ^ ((uint64_t)(uint16_t)b->binding << 48);
                     int dup1 = 0; for (int i_ = 0; i_ < n1; i_++) if (seen1[i_] == sk1) dup1 = 1;
                     if (!dup1 && n1 < 64) { seen1[n1++] = sk1; uint64_t h2_ = vk_tex_slot_handle(S.tex[st], S.img[st], (unsigned)alt);
@@ -758,3 +774,45 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
     return set;
 }
 
+
+// ---------------- diagnosis: a draw's whole texture-slot table and its pixel stage's uniform blocks ----------------
+// A slot is whatever the last bind left there, so "which texture does binding N read" needs both the table and the binds that came before the draw: g_btr keeps the last 64
+// texture binds (bind_handles_rec, gfx_vk_exec_walker.inc), which says whether the engine wrote that slot for this draw or an earlier one.
+typedef struct { uint64_t h; int32_t tid; int16_t slot; uint8_t st, changed; } btr_t;
+enum { BTR = 64 };
+static btr_t g_btr[BTR]; static int g_btr_i, g_btr_n;
+static void btr_note(int st, int slot, uint64_t h, int changed) {
+    btr_t *r = &g_btr[g_btr_i];
+    r->h = h; r->tid = (int32_t)(h & 0xfffff); r->slot = (int16_t)slot; r->st = (uint8_t)st; r->changed = (uint8_t)changed;
+    g_btr_i = (g_btr_i + 1) % BTR; if (g_btr_n < BTR) g_btr_n++;
+}
+// DM_VK_SLOTDUMP=<pixel shader key hex>[:<draws, default 40>]: for each draw of that pixel shader (an env read once, so it can be set from the DM_CTL file mid-run), list every
+// non-empty texture slot of both stages, the last texture binds, and the first four vectors of both stages' uniform blocks (MudRunner's white vegetation cards: the engine binds a
+// 1x1 white texture at the albedo slot, and the question is whether that bind belongs to this draw or is left over from an earlier one).
+static void slotdump_draw(uint32_t count, uint32_t inst) {
+    static int on = -1, left; static uint64_t key;
+    if (on < 0) { on = 0; const char *e = getenv("DM_VK_SLOTDUMP");
+        if (e && *e) { key = strtoull(e, NULL, 16); left = 40; const char *c = strchr(e, ':'); if (c) left = atoi(c + 1); on = left > 0; } }
+    if (!on || left <= 0 || !S.sh[1] || S.sh[1]->key != key) return;
+    left--;
+    VKLOG("slotdump draw: count %u instances %u: pixel shader %016llx", count, inst, (unsigned long long)key);
+    for (int k = 0; k < g_btr_n; k++) { const btr_t *r = &g_btr[(g_btr_i - g_btr_n + k + 2 * BTR) % BTR];
+        VKLOG("  recent bind stage %d slot %d ← handle %#llx id %d%s", r->st, r->slot, (unsigned long long)r->h, r->tid, r->changed ? "" : " (same as before)"); }
+    for (int st = 0; st < 2; st++) {
+        for (int sl = 0; sl < 256; sl++) {
+            uint64_t h = S.tex[st][sl]; if (!h) continue;
+            int tid = (int)(h & 0xfffff); const view_t *v = NULL; const tex_t *t = NULL;
+            if (tid && vk_tex_by_id(tid, &v, &t) && t)
+                VKLOG("  slot [%d][%d] handle %#llx id %d: %ux%ux%u format %#x levels %u serial %llu", st, sl, (unsigned long long)h, tid,
+                      t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, (unsigned long long)t->serial);
+            else VKLOG("  slot [%d][%d] handle %#llx id %d: not registered", st, sl, (unsigned long long)h, tid);
+        }
+        for (int r = 0; r < 8; r++) {
+            const p_bind_buf *u = &S.ubo[st][r]; if (!u->addr) continue;
+            float f[16]; for (int i = 0; i < 16; i++) { uint32_t w = ubo_word(st, r, i * 4); memcpy(&f[i], &w, 4); }
+            VKLOG("  ubo [%d][%d] %#llx size %u: %.4g %.4g %.4g %.4g | %.4g %.4g %.4g %.4g | %.4g %.4g %.4g %.4g | %.4g %.4g %.4g %.4g",
+                  st, r, (unsigned long long)u->addr, (unsigned)u->size, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                  f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+        }
+    }
+}
