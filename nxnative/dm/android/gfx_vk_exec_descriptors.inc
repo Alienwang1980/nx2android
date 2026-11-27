@@ -192,6 +192,11 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
     if (num && !storage) ii->sampler = samp_for(st, b, h, 1);
     if (!ii->imageView) {
         if (g_tracing) VKLOG("  texture binding %d handle %#llx id %d: no texture (%s) → a dummy view", b->binding, (unsigned long long)h, tid, !tid ? "ID 0" : g_var_now == 3 ? "variant 3" : !t ? "the ID is not registered" : "no view");
+        { static uint64_t nd[80]; static int nnd; uint64_t nk = (S.sh[st] ? S.sh[st]->key : 0) ^ ((uint64_t)(uint16_t)b->binding << 48) ^ ((uint64_t)(uint16_t)b->dim << 56);
+          int dup_ = 0; for (int i_ = 0; i_ < nnd; i_++) if (nd[i_] == nk) dup_ = 1;
+          if (!dup_ && nnd < 80) { nd[nnd++] = nk;
+              VKLOG("nulldesc: stage %d shader %016llx binding %d reg %d dim %d count %d handle %#llx id %d (%s) → dummy view", st, (unsigned long long)(S.sh[st] ? S.sh[st]->key : 0ull),
+                    (int)b->binding, (int)b->reg, (int)b->dim, (int)b->count, (unsigned long long)h, tid, !tid ? "ID 0" : !t ? "the ID is not registered" : "no view"); } }
         { static int slotdump;   // MudRunner: a 3D texture binding of the pixel stage that resolved to nothing — dump the whole slot table at that moment
           if (slotdump < 3 && st == 1 && b->dim == 2) { slotdump++;
               VKLOG("slotdump: pixel shader %016llx binding %d (3D) reg %d handle %#llx id %d resolved to nothing; slots:", (unsigned long long)(S.sh[1] ? S.sh[1]->key : 0ull), (int)b->binding, (int)b->reg, (unsigned long long)h, tid);
@@ -575,11 +580,22 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
                 // that word's handle carries the sampler this binding samples with, which the texture's own handle leaves 0.
                 int alt = b->kind == RK_TEX && b->samp_arg > 0 && (b->samp == RS_NONE || b->samp == RS_TEX) ? b->samp_arg - 1 : -1, alt_slot = b->reg;
                 g_samp_tex_now = 0;
-                if (alt >= 0 && alt < 256 && !(h & 0xfffff)) {
+                int is1px = 0;   // DM_VK_X_ALT1PX: a binding whose own slot holds a 1x1 texture reads the alt slot instead (MudRunner: its vegetation pads sample a white 1x1)
+                { static int alt1px = -1; if (alt1px < 0) { const char *e = getenv("DM_VK_X_ALT1PX"); alt1px = e && atoi(e); }
+                  if (alt1px && alt >= 0 && alt < 256 && (h & 0xfffff)) { const view_t *v1 = NULL; const tex_t *t1 = NULL;
+                      if (vk_tex_by_id((int)(h & 0xfffff), &v1, &t1) && t1 && t1->d.width * t1->d.height == 1) is1px = 1; } }
+                if (is1px) { static uint64_t seen1[64]; static int n1; uint64_t sk1 = (S.sh[st] ? S.sh[st]->key : 0) ^ ((uint64_t)(uint16_t)b->binding << 48);
+                    int dup1 = 0; for (int i_ = 0; i_ < n1; i_++) if (seen1[i_] == sk1) dup1 = 1;
+                    if (!dup1 && n1 < 64) { seen1[n1++] = sk1; uint64_t h2_ = vk_tex_slot_handle(S.tex[st], S.img[st], (unsigned)alt);
+                        VKLOG("texture slot 1x1: stage %d shader %016llx binding %d: slot %d holds a 1x1 texture (handle %#llx), alt slot %d holds %#llx", st, (unsigned long long)(S.sh[st] ? S.sh[st]->key : 0ull), (int)b->binding, (int)b->reg, (unsigned long long)h, alt, (unsigned long long)h2_); } }
+                if (alt >= 0 && alt < 256 && (!(h & 0xfffff) || is1px)) {
                     uint64_t h2 = vk_tex_slot_handle(S.tex[st], S.img[st], (unsigned)alt);
                     if (h2 & 0xfffff) {
                         if (!(h2 >> 20) && (h >> 20)) { h2 |= h & ~0xfffffull; g_samp_tex_now = 1; }
-                        static int nalt; if (nalt++ < 20) VKLOG("texture slot fallback: shader %016llx binding %d: slot %d holds no texture, reading slot %d (handle %#llx)", (unsigned long long)(S.sh[st] ? S.sh[st]->key : 0ull), (int)b->binding, (int)b->reg, alt, (unsigned long long)h2);
+                        static uint64_t seen[80]; static int nseen; uint64_t sk = (S.sh[st] ? S.sh[st]->key : 0) ^ ((uint64_t)(uint16_t)b->binding << 48);
+                        int dup = 0; for (int i_ = 0; i_ < nseen; i_++) if (seen[i_] == sk) dup = 1;
+                        if (!dup && nseen < 80) { seen[nseen++] = sk;
+                            VKLOG("texture slot fallback: stage %d shader %016llx binding %d: slot %d holds no texture, reading slot %d (handle %#llx)", st, (unsigned long long)(S.sh[st] ? S.sh[st]->key : 0ull), (int)b->binding, (int)b->reg, alt, (unsigned long long)h2); }
                         h = h2; alt_slot = alt;
                     }
                 }
