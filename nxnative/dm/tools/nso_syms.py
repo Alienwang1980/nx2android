@@ -38,7 +38,12 @@ def dynsyms(img):
     return out
 
 def imports(exefs, mod='main'): return {s for s, defined, _ in dynsyms(load(os.path.join(exefs, mod))) if not defined}
-def exports(exefs, mod='sdk'): return {s for s, defined, bind in dynsyms(load(os.path.join(exefs, mod))) if defined and bind in (1, 2)}
+def sdk_mod(exefs):
+    """The SDK module's file name: sdk, or nnSdk (MudRunner - American Wilds Edition names it nnSdk)"""
+    return next((m for m in ('sdk', 'nnSdk') if os.path.exists(os.path.join(exefs, m))), 'sdk')
+def exports(exefs, mod=None):
+    mod = mod or sdk_mod(exefs)
+    return {s for s, defined, bind in dynsyms(load(os.path.join(exefs, mod))) if defined and bind in (1, 2)}
 
 def area(s):
     m = re.match(r'_ZN(?:K)?2nn(\d+)(\w+)', s)

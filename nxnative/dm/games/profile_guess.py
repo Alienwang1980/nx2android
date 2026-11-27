@@ -97,7 +97,7 @@ def facts_of(exefs, romfs):
             F['glslc'], F['glsl_src'], F['gl_names'] = img.count(GLSLC_MAGIC), img.count(b'#version '), img.count(b'glShaderSource')
             F['gl_src'] = len(re.findall(GL_SRC, img))
             F['main_markers'] = {name for pat, name in MARKERS if pat in img}
-        m['kind'] = {'main': 'the game', 'sdk': 'nnSdk', 'rtld': 'rtld'}.get(p.name) or kind(m)
+        m['kind'] = {'main': 'the game', 'sdk': 'nnSdk', 'nnSdk': 'nnSdk', 'rtld': 'rtld'}.get(p.name) or kind(m)
     F['sysres'], F['program'] = npdm(exefs / 'main.npdm')
     major = {v.split('_')[0] for v in F['sdkver']}
     F['sdk'] = min((int(v) for v in major if v.isdigit()), default=0)
@@ -136,10 +136,11 @@ def guess(F, hooks=None):
     # Code modules: a subsdk main takes nothing from (nothing the host does not supply itself) is not loaded: NVIDIA's OpenGL / Vulkan drivers and the Vulkan loader under a Vulkan game
     # (the host's Vulkan layer answers main's vk* calls, and a loaded driver would take them first), GLSLC and nn::pcm under Super Mario Galaxy. The movie modules stay.
     # NVIDIA's OpenGL and Vulkan drivers are never loaded: they program the GPU through NvRm, which the host does not have. Absolum (FNA3D on NVN) imports EGL for SDL3's GL support, never used
-    order = lambda m: (m != 'main', m == 'sdk', int(m[6:]) if m.startswith('subsdk') and m[6:].isdigit() else 0)
+    sdk = 'nnSdk' if 'nnSdk' in mods and 'sdk' not in mods else 'sdk'   # MudRunner - American Wilds Edition names the SDK module nnSdk
+    order = lambda m: (m != 'main', m == sdk, int(m[6:]) if m.startswith('subsdk') and m[6:].isdigit() else 0)
     keep, drop = [], []
     for name in sorted((m for m in mods if m != 'rtld'), key=order):
-        if name in ('main', 'sdk') or ((imp & mods[name]['exports']) - hooks and mods[name]['kind'] not in GPU_DRIVERS): keep.append(name)
+        if name in ('main', sdk) or ((imp & mods[name]['exports']) - hooks and mods[name]['kind'] not in GPU_DRIVERS): keep.append(name)
         else: drop.append(f'{name} ({mods[name]["kind"]})')
     G['modules'] = (' '.join(keep), f'not loaded, main takes nothing from them the host does not supply: {", ".join(drop)}' if drop else 'every module main imports from')
 

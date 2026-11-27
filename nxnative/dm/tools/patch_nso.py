@@ -655,6 +655,34 @@ def jump_offsets(insl, j, copy_first=False, far_base=False):
     if page is None: return None
     tb = page + lo
     return [tb + struct.unpack_from('<i', IMG, tb + 4 * i)[0] for i in range(n)]
+def jump_offsets_far_cmp(insl, j):
+    """The offset-table form of jump_offsets with the bounds check farther back than its 16-instruction window (MudRunner - American Wilds Edition, SDK 4:
+    main+0x2f6d44 cmp w7,#0x19; b.hi; 20 instructions of register moves; adrp x12 + add x12; ldrsw x18,[x12,x7,lsl #2]; add x18,x18,x12; br x18). The check must name
+    the index register, branch out right after it, and nothing may write the index between the check and the load. Every target must be an instruction of this piece.
+    Tried only after every other form failed. Returns all targets, or None if not recognized"""
+    ctx = insl[max(0, j - 16):j]
+    add = next((p for p in reversed(ctx) if p.mnemonic == 'add' and re.fullmatch(r'x18, x\d+, x\d+', p.op_str)), None)
+    if not add: return None
+    _, t, rb = add.op_str.split(', ')
+    ld = next((p for p in reversed(ctx) if p.mnemonic == 'ldrsw' and re.fullmatch(rf'{t}, \[{rb}, x(\d+), lsl #2\]', p.op_str)), None)
+    if not ld: return None
+    idx = 'w' + re.fullmatch(rf'{t}, \[{rb}, x(\d+), lsl #2\]', ld.op_str).group(1)
+    k = insl.index(ld); cmp = None
+    for q in range(k - 1, max(0, k - 64) - 1, -1):
+        p = insl[q]
+        m = re.fullmatch(r'(w\d+), #(0x[0-9a-f]+|\d+)', p.op_str) if p.mnemonic == 'cmp' else None
+        if m and m.group(1) == idx:
+            if q + 1 < len(insl) and insl[q + 1].mnemonic.startswith('b.') and insl[q + 1].op_str.startswith('#'): cmp = p
+            break
+        if p.mnemonic not in ('cmp', 'cmn', 'tst') and any(p.reg_name(r) in (idx, 'x' + idx[1:]) for r in p.regs_access()[1]): return None
+    if not cmp: return None
+    n = int(cmp.op_str.split('#')[1], 0) + 1
+    tb = table_base(insl, k, rb)
+    if tb is None: tb = table_base(insl, k, rb, far=True)
+    if tb is None or tb < 0 or tb + 4 * n > len(IMG): return None
+    t = [tb + struct.unpack_from('<i', IMG, tb + 4 * i)[0] for i in range(n)]
+    fa, fb = insl[0].address, insl[-1].address + 4
+    return t if all(fa <= x < fb and x % 4 == 0 for x in t) else None
 def table_base(insl, k, rb, far=False):
     """Address the table-base register rb holds at insl[k]: its writer chain before k must be add rb,rb,#lo after adrp rb (as in jump_offsets); None otherwise.
     The chain is searched 256 instructions back, or with far to the function's start, through no call when rb is caller-saved (capstone lists only x30 as a call's write; a call between
@@ -863,6 +891,7 @@ for pi, (fa, fb) in enumerate(funcs):
                 if not tgt and tail_call(insl, j): tailcalls.add(ins.address); continue
                 if not tgt and (far := jump_bytes_far(insl, j)): jumps[ins.address] = far; continue
                 if not tgt: tgt = jump_offsets(insl, j, copy_first=True, far_base=True)   # the index copied before the check (check_before_copy) or the base set far back, only where every other form failed
+                if not tgt: tgt = jump_offsets_far_cmp(insl, j)   # the bounds check more than 16 instructions before the load: MudRunner - American Wilds Edition, SDK 4
                 assert tgt, f'jump table {ins.address:x}'
                 tabjumps[ins.address] = tgt; continue
             jumps[ins.address] = (base, width)

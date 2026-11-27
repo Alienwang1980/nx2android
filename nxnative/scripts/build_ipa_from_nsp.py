@@ -622,7 +622,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env):
     R.append('- SDK components: ' + (', '.join(sorted(F['comps'])) or '—'))
     if F['unity']: R.append('- Unity: ' + ', '.join(sorted(F['unity'])))
     R.append('- engine and API markers: ' + ('; '.join(f'{k} ({", ".join(v)})' for k, v in F['markers'].items()) or '—'))
-    extra = [n for n in mods if n not in ('main', 'sdk', 'rtld')]
+    extra = [n for n in mods if n not in ('main', 'sdk', 'nnSdk', 'rtld')]   # nnSdk: MudRunner - American Wilds Edition's SDK module name
 
     # RomFS manifest
     R += ['', f'## RomFS: {rom["n"]} files, {rom["bytes"] / 2**30:.2f} GB', '', '| top level | files | GB |', '|---|---|---|']
