@@ -238,6 +238,12 @@ def classify(stage, b, res):
             t = next((slot(x, TEX_BASE, tb) for x in tw if slot(x, TEX_BASE, tb) is not None and x * 4 < SEPTEX_BASE), None)
             if t is None: t = next((SEPTEX_SLOT0 + slot(x, SEPTEX_BASE, tb) for x in tw if slot(x, SEPTEX_BASE, tb) is not None and x * 4 < SAMP_BASE), None)
             e.update(kind='tbuf' if b['type'] == 'tbuf' else 'tex', reg=t)
+            if ty == 1 and t is not None and t < SEPTEX_SLOT0:
+                # A type-1 handle names two descriptor words. In a game whose driver table is [textures N][samplers M], one word points into the samplers and holds no
+                # texture (MudRunner: entries 24-31): its whole library writes the pairs in both orders, so the texture can be the second word. The host tries it when the
+                # first has no texture (that game's composite read the two 3D LUTs only at slots 16/17 while the first word named sampler entry 25).
+                alt = [x for x in (slot(o0, TEX_BASE, tb), slot(o1, TEX_BASE, tb)) if x is not None and x != t]
+                if len(alt) == 1: e['alt'] = alt[0]
             if ty == 3: e['samp_id'] = o1
             elif ty: e['samp'] = next((slot(x, SAMP_BASE, sb) for x in words if x * 4 >= SAMP_BASE and slot(x, SAMP_BASE, sb) is not None), None)
             else: e['samp_tex'] = True   # the sampler ID is in the same handle as the texture
@@ -274,6 +280,9 @@ def refl_bin(binds, c1, local):
         elif e.get('samp') is not None: samp, sarg = SAMP_SLOT, e['samp']
         elif e.get('samp_id') is not None: samp, sarg = SAMP_ID, e['samp_id']
         elif e.get('samp_ubo'): samp, sarg = SAMP_UBO, e['samp_ubo'][0] | e['samp_ubo'][1] << 8
+        # A texture binding's second candidate slot (classify() e['alt']): stored in samp_arg (+1, 0 = none) only where nothing else reads it; the host tries it when the
+        # binding's own slot holds no texture (gfx_vk_exec_descriptors.inc, MudRunner's composite LUTs).
+        if e.get('alt') is not None and kind == KIND['tex'] and samp in (SAMP_NONE, SAMP_TEX): sarg = e['alt'] + 1
         flags = (1 if e.get('arrayed') else 0) | (2 if e.get('ms') else 0) | (4 if e.get('rw') else 0) | (8 if e.get('fetch1d') else 0)
         out.append(struct.pack('<BBBBHHhBBii', kind, DESC.get(e['type'], 255), 0xff if e.get('dim') is None else e['dim'], flags, e['binding'], e['count'],
                                reg, samp, e.get('fmt') or 0, off, sarg))

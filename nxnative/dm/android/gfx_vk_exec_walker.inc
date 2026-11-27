@@ -37,6 +37,14 @@ static void bind_handles_rec(uint32_t op, const void *a) {
         uint64_t *d = NULL;
         uint64_t *q = NULL;
         if (op == OP_BIND_TEX || op == OP_BIND_TEX1) { if (slot >= 0 && slot < 256) { d = &S.tex[st][slot]; q = &S.tex_sseq[st][slot]; } }
+        if ((op == OP_BIND_TEX || op == OP_BIND_TEX1) && b->n <= 32) {   // MudRunner: which slots the engine really binds 3D textures (the LUTs) to, and where the sampler-with-ID-0 handles come from
+            static int n3, n0s; if (n3 < 120 || n0s < 120) {
+                int tid = (int)(b->h[i] & 0xfffff); const view_t *v = NULL; const tex_t *t = NULL;
+                if (tid && n3 < 120 && vk_tex_by_id(tid, &v, &t) && t && t->d.depth > 1) { n3++;
+                    VKLOG("bind3d stage %d slot %d: handle %#llx → id %d %ux%ux%u nvn format %#x serial %llu (call %d)", st, slot, (unsigned long long)b->h[i], tid, t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)t->serial, n3); }
+                if (tid == 0 && (b->h[i] >> 20) != 0 && n0s < 120) { n0s++;
+                    VKLOG("bind0samp stage %d slot %d: handle %#llx (sampler %llu) → texture ID 0 (call %d)", st, slot, (unsigned long long)b->h[i], (unsigned long long)(b->h[i] >> 20), n0s); }
+            } }
         else if (op == OP_BIND_SAMP) { if (slot >= 0 && slot < 128) { d = &S.samp[st][slot]; q = &S.samp_sseq[st][slot]; } }
         else if (op == OP_BIND_IMG) { if (slot >= 0 && slot < 32) d = &S.img[st][slot]; }
         if (d && *d != b->h[i]) { int code = op == OP_BIND_SAMP ? 2 : op == OP_BIND_IMG ? 3 : 1; uint64_t k = (uint64_t)code << 16 | (uint64_t)slot; g_c2h[st] ^= c2mix(k, *d) ^ c2mix(k, b->h[i]); }   // (c2 by its slots)

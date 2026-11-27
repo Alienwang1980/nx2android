@@ -835,9 +835,12 @@ __attribute__((weak)) uint64_t nvn_jobs_queued(void) { return 0; }
 __attribute__((weak)) uint64_t nvn_replaying_job(void) { return 0; }
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     if (tid < 0) return;
-    if (tid == 0 && t) {   // MudRunner (Saber3D) binds pool slot 0 with a real sampler in its post pass; log what the game put there
-        static int n0; if (n0 < 8) { n0++;
-            VKLOG("texture ID 0 registered: %ux%ux%u nvn format %#x target %d levels %u serial %llu, view %s", t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, (unsigned long long)t->serial, v ? "yes" : "no"); }
+    {   // MudRunner (Saber3D) binds pool slots that lookup as texture ID 0: log every registration so the pool's layout is visible
+        static int nlog, n0;
+        if (tid == 0 && n0 < 16) { n0++; VKLOG("texture ID 0 registered: t=%s", t ? "yes" : "no"); }
+        if (nlog < 600) { nlog++; VKLOG("texreg id %d: %s%ux%ux%u nvn format %#x target %d levels %u serial %llu, view %s, pool %p+%#llx size %#llx", tid, t ? "" : "NULL t, ",
+            t ? t->d.width : 0, t ? t->d.height : 0, t ? t->d.depth : 0, t ? t->d.format : 0, t ? t->d.target : 0, t ? t->d.levels : 0, t ? (unsigned long long)t->serial : 0ull, v ? "yes" : "no",
+            t ? (const void *)t->pool : NULL, t ? (unsigned long long)t->off : 0ull, t ? (unsigned long long)t->L.size : 0ull); }
     }
     uint64_t seq = nvn_jobs_queued();
     pthread_mutex_lock(&g_rmu);

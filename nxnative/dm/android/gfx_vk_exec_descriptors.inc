@@ -101,6 +101,7 @@ static VkSampler samp_cached(int sid) {
     VkSampler s = vk_samp_by_id(sid); c[k].gen = g; c[k].sid = sid; c[k].s = s; return s;
 }
 static uint64_t g_tex_sseq;   // stage_set: the bind count of the texture slot being collected (0 for handles read from memory)
+static int g_samp_tex_now;    // the binding being collected takes its sampler from its own handle even though its reflection names no source (the 'alt' slot fallback)
 static VkSampler samp_for(int st, const dmsv_bind *b, uint64_t texh, int nearest) {   // nearest: its unfiltered twin (integer views)
     int sid = 0; uint64_t seq = 0;
     switch (b->samp) {
@@ -108,7 +109,7 @@ static VkSampler samp_for(int st, const dmsv_bind *b, uint64_t texh, int nearest
     case RS_SLOT: sid = b->samp_arg >= 0 && b->samp_arg < 128 ? (int)(S.samp[st][b->samp_arg] >> 20) : 0; seq = sid ? S.samp_sseq[st][b->samp_arg] : 0; break;
     case RS_ID: sid = b->samp_arg; break;
     case RS_UBO: sid = (int)(mem_handle(ubo_word(st, b->samp_arg & 0xff, b->samp_arg >> 8) & ~0xfffffull) >> 20); break;
-    default: break;
+    default: if (g_samp_tex_now) { sid = (int)(texh >> 20); seq = g_tex_sseq; } break;
     }
     VkSampler vk_samp_by_id_nearest(int sid), vk_samp_at(int sid, uint64_t seq, int nearest); uint64_t mtl_samp_seq(void);
     if (!g_samp_snap || seq >= mtl_samp_seq()) seq = 0;   // no registration since the bind: the newest (the cached lookups)
@@ -191,6 +192,14 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
     if (num && !storage) ii->sampler = samp_for(st, b, h, 1);
     if (!ii->imageView) {
         if (g_tracing) VKLOG("  texture binding %d handle %#llx id %d: no texture (%s) → a dummy view", b->binding, (unsigned long long)h, tid, !tid ? "ID 0" : g_var_now == 3 ? "variant 3" : !t ? "the ID is not registered" : "no view");
+        { static int slotdump;   // MudRunner: a 3D texture binding of the pixel stage that resolved to nothing — dump the whole slot table at that moment
+          if (slotdump < 3 && st == 1 && b->dim == 2) { slotdump++;
+              VKLOG("slotdump: pixel shader %016llx binding %d (3D) reg %d handle %#llx id %d resolved to nothing; slots:", (unsigned long long)(S.sh[1] ? S.sh[1]->key : 0ull), (int)b->binding, (int)b->reg, (unsigned long long)h, tid);
+              for (int s_ = 0; s_ < 48; s_++) if (S.tex[1][s_]) { const view_t *vv_ = NULL; const tex_t *tt_ = NULL;
+                  int tid_ = (int)(S.tex[1][s_] & 0xfffff);
+                  if (tid_ && vk_tex_by_id(tid_, &vv_, &tt_) && tt_) VKLOG("  slotdump [1][%d] handle %#llx id %d: %ux%ux%u nvn format %#x target %d serial %llu", s_, (unsigned long long)S.tex[1][s_], tid_, tt_->d.width, tt_->d.height, tt_->d.depth, tt_->d.format, tt_->d.target, (unsigned long long)tt_->serial);
+                  else VKLOG("  slotdump [1][%d] handle %#llx id %d: not registered", s_, (unsigned long long)S.tex[1][s_], tid_); }
+          } }
         // A texture buffer in a slot the translator read as 2D rows of 16384 texels (a 1D integer fetch with no type answer, Program.cs RecordTexelFetch1D; flag 8,
         // shader_vk.py): the Apple host binds the buffer as such rows (nvn_mtl.m tbuf_as_2d), this backend has no image over a buffer, so the shader reads the dummy.
         // Fire Emblem: Three Houses' eye layer read its lighting tables (slots 18-20) so: white, noisy eyes. The profile's answer table fixes it (the slot becomes a texel buffer)
@@ -561,8 +570,21 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
             for (int k = 0; k < cnt; k++) {
                 uint64_t h = b->kind == RK_TEX ? vk_tex_slot_handle(S.tex[st], S.img[st], (unsigned)b->reg) :
                              b->kind == RK_TEX_UBO ? mem_handle(ubo_word(st, b->reg, b->off + 8 * k)) : (b->off >= 0 ? c2_handle(st, b->off + 8 * k) : 0);
-                g_tex_sseq = b->kind == RK_TEX && b->reg >= 0 && b->reg < 256 ? S.tex_sseq[st][b->reg] : 0;
-                int num = tex_desc_for(st, b, h, &ii[nii + k], 0);
+                // A type-1 handle's second descriptor word (shader_vk.py classify() 'alt', samp_arg + 1): the host reads it when the binding's own slot holds no texture.
+                // MudRunner's composite names its two 3D LUTs there (slots 16/17) while the first word points into the sampler table (entries 24-31, bound with no texture):
+                // that word's handle carries the sampler this binding samples with, which the texture's own handle leaves 0.
+                int alt = b->kind == RK_TEX && b->samp_arg > 0 && (b->samp == RS_NONE || b->samp == RS_TEX) ? b->samp_arg - 1 : -1, alt_slot = b->reg;
+                g_samp_tex_now = 0;
+                if (alt >= 0 && alt < 256 && !(h & 0xfffff)) {
+                    uint64_t h2 = vk_tex_slot_handle(S.tex[st], S.img[st], (unsigned)alt);
+                    if (h2 & 0xfffff) {
+                        if (!(h2 >> 20) && (h >> 20)) { h2 |= h & ~0xfffffull; g_samp_tex_now = 1; }
+                        static int nalt; if (nalt++ < 20) VKLOG("texture slot fallback: shader %016llx binding %d: slot %d holds no texture, reading slot %d (handle %#llx)", (unsigned long long)(S.sh[st] ? S.sh[st]->key : 0ull), (int)b->binding, (int)b->reg, alt, (unsigned long long)h2);
+                        h = h2; alt_slot = alt;
+                    }
+                }
+                g_tex_sseq = b->kind == RK_TEX && alt_slot >= 0 && alt_slot < 256 ? S.tex_sseq[st][alt_slot] : 0;
+                int num = tex_desc_for(st, b, h, &ii[nii + k], 0); g_samp_tex_now = 0;
                 if (num && i < 64) { if (num == 1) g_num_um |= 1ull << i; else g_num_im |= 1ull << i; }
             }
             wr->pImageInfo = &ii[nii]; nii += (uint32_t)cnt; wr->descriptorCount = (uint32_t)cnt; wr->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; nw++;
