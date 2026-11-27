@@ -835,6 +835,10 @@ __attribute__((weak)) uint64_t nvn_jobs_queued(void) { return 0; }
 __attribute__((weak)) uint64_t nvn_replaying_job(void) { return 0; }
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     if (tid < 0) return;
+    if (tid == 0 && t) {   // MudRunner (Saber3D) binds pool slot 0 with a real sampler in its post pass; log what the game put there
+        static int n0; if (n0 < 8) { n0++;
+            VKLOG("texture ID 0 registered: %ux%ux%u nvn format %#x target %d levels %u serial %llu, view %s", t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels, (unsigned long long)t->serial, v ? "yes" : "no"); }
+    }
     uint64_t seq = nvn_jobs_queued();
     pthread_mutex_lock(&g_rmu);
     if (tid >= g_ntreg) { int n = tid + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
@@ -851,7 +855,7 @@ static __thread treg_ver t_treg;   // the version a lookup found, copied (the ta
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out) {
     uint64_t job = nvn_replaying_job();
     pthread_mutex_lock(&g_rmu);
-    const treg_ver *r = tid > 0 && tid < g_ntreg ? &g_treg[tid].cur : NULL;
+    const treg_ver *r = tid >= 0 && tid < g_ntreg ? &g_treg[tid].cur : NULL;   // id 0 is a pool slot like any other (MudRunner registers its default there; the old > 0 dropped it)
     if (r && job && r->seq >= job && g_treg[tid].old)   // registered after this job was queued: the newest earlier one
         for (int k = 0; k < TREG_OLD; k++) { const treg_ver *o = &g_treg[tid].old[k]; if (!o->ok) break; r = o; if (o->seq < job) break; }
     int ok = r && r->ok; if (ok) t_treg = *r;
@@ -990,7 +994,12 @@ VkImageView vk_dummy_view(int dim, int arrayed, int ms, int storage, int is_int)
             if (d == 2) t.d.depth = 1;
             *pi = img_new(&t, vk_fmt(t.d.format));
             VkCommandBuffer cb = vk_upload_cmd(); vk_tex_prepare(cb, *pi);
-            VkClearColorValue z = {{0}}; VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+            VkClearColorValue z; memset(&z, 0, sizeof z);
+            // DM_VK_DUMMY_WHITE=1: unbound slots read white, not zeros. A probe, not a fix: a game whose post shader expects a neutral (white) default
+            // texture shows whether the dummy's black is what makes its output collapse, without knowing which texture the game meant to bind
+            { static int w = -1; if (w < 0) { const char *e = getenv("DM_VK_DUMMY_WHITE"); w = e && *e && *e != '0'; }
+              if (w) { if (is_int) { z.uint32[0] = z.uint32[1] = z.uint32[2] = z.uint32[3] = 1u; } else { z.float32[0] = z.float32[1] = z.float32[2] = z.float32[3] = 1.0f; } } }
+            VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
             if (!ms) vkCmdClearColorImage(cb, (*pi)->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
         }
         vkimg_t *im = *pi;

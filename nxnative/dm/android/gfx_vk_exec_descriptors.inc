@@ -153,7 +153,7 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
     }
     int num = 0; g_tvc_miss++;
     if (tid && g_tvc[ck].epoch != g_set_epoch && g_tvc[ck].gen == g_tex_gen && g_tvc[ck].tid == tid && g_tvc[ck].dim == b->dim && g_tvc[ck].arr == (b->flags & 1) && g_tvc[ck].sc == sc) g_tvc_cold++;
-    if (tid && g_var_now != 3 && vk_tex_by_id(tid, &v, &t) && t) {
+    if (g_var_now != 3 && vk_tex_by_id(tid, &v, &t) && t) {   // id 0 included: MudRunner (Saber3D) registers a real texture in pool slot 0
         // a storage image the shader declares as integers over a float or unorm texture of the same texel size: a view of the same image in that class, so the shader
         // reads the texels' bits (FINAL FANTASY TACTICS' UI composite loads its RGBA8 window as r32ui; through a float view its blend came out yellow and white). Integer
         // textures keep their own views and the shader variants of gfx_vk_shader.c
