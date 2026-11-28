@@ -1,0 +1,20 @@
+# Alien Isolation: texture buffers the translator read as 2D rows (a 1D fetch with no type answer).
+# The host's [RED] [vk] "reads texture slot N as 2D rows ... reads a dummy" lines named these keys
+# and slots; answering "buffer" makes each such slot a texel buffer (shader_split.py merges this
+# table over the generated shader_facts.tsv, same row format).
+01838dcdb9e9ec87	{"tex":{"0":"buffer"}}
+07e1917c2721b5da	{"tex":{"2":"buffer"}}
+4bbceef5b4d9d65f	{"tex":{"0":"buffer"}}
+79914b7c384e476c	{"tex":{"2":"buffer"}}
+7cb279cce78fab0a	{"tex":{"2":"buffer"}}
+912374bbb4d65136	{"tex":{"0":"buffer","1":"buffer"}}
+9a49de1112101e23	{"tex":{"2":"buffer"}}
+9cb96419635e2c87	{"tex":{"2":"buffer"}}
+9e559799af0288c3	{"tex":{"2":"buffer"}}
+a2d0cfd2f67907e6	{"tex":{"0":"buffer","1":"buffer"}}
+a3f3e7ab04263d0c	{"tex":{"0":"buffer"}}
+d88bcab6dfddcb7c	{"tex":{"2":"buffer"}}
+ded3fc46b4e6c7c0	{"tex":{"2":"buffer"}}
+e2898343ee082e0d	{"tex":{"2":"buffer"}}
+e610624a29085060	{"tex":{"0":"buffer"}}
+f6ee30123ceaff4d	{"tex":{"2":"buffer"}}
