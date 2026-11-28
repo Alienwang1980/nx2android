@@ -295,6 +295,10 @@ void vk_init(void) {
     V.has_dtiming = has_ext(ex, ne, "VK_GOOGLE_display_timing");   // frame pacing on the display (gfx_vk_present.c pace_*)
     V.has_bc = ff.features.textureCompressionBC; V.has_astc = ff.features.textureCompressionASTC_LDR; V.has_gs = ff.features.geometryShader;
     V.has_gs_pointsize = ff.features.shaderTessellationAndGeometryPointSize;
+    // Qualcomm's Adreno 8xx report textureCompressionBC, but BC3 (DXT5) sampling reads the blocks wrong: Alien: Isolation's 32x32 DXT5 button glyphs
+    // come out as coloured noise through the native path, while the same bytes put through the CPU decoder draw the icons right. Keep BC on the CPU
+    // decode path on every Qualcomm GPU (as on every Adreno before the 8xx). DM_VK_X_BC_FORCE=1 keeps them native anyway.
+    { const char *e = getenv("DM_VK_X_BC_FORCE"); if (!(e && atoi(e)) && V.props.vendorID == 0x5143) V.has_bc = 0; }
     { const char *e = getenv("DM_VK_X_BC_CPU"); if (e && atoi(e)) V.has_bc = 0; }   // (start-up) BC textures decoded on the CPU as on a device without them (gfx_vk_tex.c bc_decode)
     V.max_aniso = ff.features.samplerAnisotropy ? fminf(16, V.props.limits.maxSamplerAnisotropy) : 1;
     // subgroups: where the shaders' votes, ballots and shuffles may run; a module whose stage lacks them runs as subgroups of one invocation (gfx_vk_shader.c, spv_one_lane).

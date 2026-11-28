@@ -367,6 +367,7 @@ DM_VK_WINDOW_GAME_RATE	bool	0	profile	live	gfx_vk_present.c	1 = the display rate
 DM_VK_XFB	bool		debug	?	gfx_vk_exec.c	
 DM_VK_X_ALT1PX	bool		debug	?	gfx_vk_exec_descriptors.inc	diagnostic: a binding whose own slot holds a 1x1 texture reads the alternate slot instead (MudRunner: its vegetation pads sample a white 1x1)
 DM_VK_X_BC_CPU	bool		debug	start	gfx_vk_core.c	BC textures decoded on the CPU into uncompressed images (`gfx_vk_tex.c` `bc_decode`), as on a driver without `textureCompressionBC`. With `DM_VK_X_FENCES=1` the Y700 stands in for those phones; Wonder's level 1: about 1 more dropped frame in 300, ~100 MiB more memory
+DM_VK_X_BC_FORCE	bool		debug	start	gfx_vk_core.c	Keep BC textures native on a Qualcomm GPU despite the block-decode problem (the Adreno 8xx report `textureCompressionBC` but draw BC3 blocks as coloured noise; Alien: Isolation's DXT5 button glyphs). Every other vendor and every Adreno before the 8xx is native anyway
 DM_VK_X_COLOR	bool		debug	?	gfx_vk_exec.c	
 DM_VK_X_CUTANY	bool	0	profile	live	gfx_vk_exec.c	1 = command buffers may be cut before any pass (not only passes with a new depth image)
 DM_VK_X_CUTFS	hex		debug	live	gfx_vk_exec.c	Diagnostic only: split before and after draws with this fragment shader, for before/after pass dumps. Off by default.
