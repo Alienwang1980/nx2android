@@ -218,15 +218,16 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             // Loaded module: report the regions in Horizon's layout -- code [0, ro) Code+RX, read-only [ro, data) Code+R, data and bss [data, patch area) CodeData+RW.
             // The SDK's C++ exception unwinding (nn::ro::detail::GetExceptionInfo) walks back from the PC over "Code+RX" regions to find the module start, forward over Code then CodeData to find its end, then reads MOD0 at the module start for .eh_frame_hdr.
             // Previously "the 4 KiB page around it, Code+RX" was reported: the backward walk ran on into other memory, found no MOD0 and aborted (Engage's IL2CPP throws a C++ exception for every managed exception).
-            // The rewriter's patch area is reported as CodeData+RX: modules sit back to back in the host, and an executable patch area reported as Code+RX would merge the previous module into the backward walk
-            // Modules with the patch area before the base (patch_off < 0): the patch area is reported alone as CodeData+RX, and data and bss run to the end of the image
+            // The rewriter's patch area is executable, but must not be reported as RX (nor Code): nn::diag's GetAllModuleInfo walks the whole address space and passes every RX block to GetModuleInfoImpl, whose GetExceptionInfo accepts only Code states (3, 8) -- on a CodeData+RX patch area it fails, ModuleParser::MoveNext returns false, and that ends the entire enumeration (the walk never reaches the modules above the patch area; Alien Isolation then finds no module holding its const data and aborts with SIGILL)
+            // Reported as CodeData+RW it is plain data: the module enumeration skips it, GetExceptionInfo's backward walk still stops at it (modules sit back to back in the host, and it used to stop at it because Code+RX merged the previous module into the walk), and the forward CodeData walk still counts it into the module end
+            // Modules with the patch area before the base (patch_off < 0): the patch area is reported alone as CodeData+RW, and data and bss run to the end of the image
             module_t *mm = module_of(a); uint64_t off = (uint64_t)(a - mm->base), mb = (uint64_t)mm->base;
             uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off > 0 ? (uint64_t)mm->patch_off : mm->size;
-            if (a < mm->base)  { base = mb + mm->patch_off; size = mm->patch_len; state = 4/*CodeData*/; perm = 5; }
+            if (a < mm->base)  { base = mb + mm->patch_off; size = mm->patch_len; state = 4/*CodeData*/; perm = 3; }
             else if (off < ro) { base = mb;      size = ro;            state = 3/*Code*/;     perm = 5; }
             else if (off < da) { base = mb + ro; size = da - ro;       state = 3/*Code*/;     perm = 1; }
             else if (off < pa) { base = mb + da; size = pa - da;       state = 4/*CodeData*/; perm = 3; }
-            else               { base = mb + pa; size = mm->size - pa; state = 4/*CodeData*/; perm = 5; }
+            else               { base = mb + pa; size = mm->size - pa; state = 4/*CodeData*/; perm = 3; }
         }
         else {
             // The address lies in "the current host thread's stack": report the whole stack (state 0xB = stack). When the SDK initializes the main thread record it queries here with the sp at that moment and takes the reported range as the main thread stack;
@@ -234,8 +235,28 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             // so the main thread stack was recorded as one page. Whether the sp at init and a later sp share a page depends on the absolute position of the host stack top, which moves with the total length of environment variables / launch arguments (a different environment occasionally aborts at startup).
             uint64_t top = (uint64_t)pthread_get_stackaddr_np(pthread_self()), ssz = pthread_get_stacksize_np(pthread_self());
             if (addr < top && addr >= top - ssz) { base = top - ssz; size = ssz; state = 0xB/*Stack*/; perm = 3; }
-            // Other host memory: report "free, no permissions" (the 4 KiB page around it) as Horizon does for unmapped addresses. It used to report Code+RX, and GetExceptionInfo walking back from main merged on through host memory down to 0
-            else { base=addr & ~0xFFFull; size=0x1000; state=0/*Free*/; perm=0; } }
+            // Other host memory: report "free, no permissions" as Horizon does for unmapped addresses. It used to report Code+RX, and GetExceptionInfo walking back from main merged on through host memory down to 0.
+            // The SDK's diag module (nn::diag::GetAllModuleInfo) enumerates the whole address space from 0 by stepping QueryMemory: its MemoryBlockParser never gets a range (SetRange is not called), so the walk advances to the end of the reported block and finishes only when the block does not advance (end <= addr) or the query fails.
+            // On Horizon one step per memory block suffices, and past the address space the kernel returns a fake "inaccessible" block (base = address space end, size = 0 - base; base + size wraps to 0 → finish). At 4 KiB a step the old fallback needed ~130 million steps to reach the guest address space and never terminated
+            else if ((uint64_t)addr < (uint64_t)g_as) {
+                // Below the guest address space: one free block up to its base, so the walk steps over it at once
+                base = addr & ~0xFFFull; size = (uint64_t)g_as - base; state = 0/*Free*/; perm = 0;
+            } else {
+                const uint64_t AS_END = 0x8000000000ull;   // 64-bit process address space end (512 GB; Atmosphere svc_memory_map.hpp AddressMemoryRegion39Size)
+                if (addr >= AS_END) {
+                    // Outside the address space, as on Horizon: the fake inaccessible block (state 0x10), base + size wraps to 0 → the walk finishes
+                    base = AS_END; size = 0 - AS_END; state = 0x10/*Inaccessible*/; perm = 0;
+                } else {
+                    // Between the address space and the modules / above the last module: free up to the next module image (patch area included when it sits before the base), else up to AS_END
+                    uint64_t next = AS_END;
+                    for (int i = 0; i < g_nmod; i++) {
+                        uint64_t lo = (uint64_t)(uintptr_t)g_mod[i].base;
+                        if (g_mod[i].patch_off < 0) lo -= (uint64_t)(-g_mod[i].patch_off);
+                        if (lo > addr && lo < next) next = lo;
+                    }
+                    base = addr & ~0xFFFull; size = next - base; state = 0/*Free*/; perm = 0;
+                }
+            } }
         pthread_mutex_unlock(&g_map_lock);
         if (mi) { uint64_t *m=(uint64_t*)mi; m[0]=base; m[1]=size; ((uint32_t*)mi)[4]=state; ((uint32_t*)mi)[5]=0; ((uint32_t*)mi)[6]=perm; ((uint32_t*)mi)[7]=0; ((uint32_t*)mi)[8]=0; }
         regs[0] = 0; regs[1] = 0; return 0;
