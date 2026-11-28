@@ -3,7 +3,7 @@
 # the rewrite for DM_TARGET=android, the Vulkan shader bundle, the host built with the player's NDK, the APK, the data pack and the install.
 # Work files go where upstream's NSP script puts them, <game folder>/<title ID>_build/ (extract/, aoc/, shader/, logs/ are shared with an iOS build of the same folder),
 # with the Android ones in its android/ folder.
-import hashlib, importlib.util, json, os, re, shlex, shutil, sys, time, traceback
+import fnmatch, hashlib, importlib.util, json, os, re, shlex, shutil, sys, time, traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -556,6 +556,13 @@ class Port:
     # ---- shaders compiled by the game's GLSLC at boot, captured on the Android device ----
     GLSLC_SECS = 60
     GLSLC_SMALL = 16 << 20   # Preserve main's small-file startup RomFS staging.
+    # DM_GLSLC_KEEP: comma-separated RomFS-relative glob patterns whose files keep their real bytes above GLSLC_SMALL.
+    # Some games read big archives (data paks, level texture bundles) before they compile any shader; zero-filled
+    # stand-ins crash that boot. Empty by default: every big file stays sparse, as before.
+    GLSLC_KEEP = tuple(p.strip() for p in os.environ.get('DM_GLSLC_KEEP', '').split(',') if p.strip())
+
+    def keep_big(self, rel):
+        return any(fnmatch.fnmatchcase(rel, pat) for pat in self.GLSLC_KEEP)
 
     def glslc_todo(self):
         want = nsp.glslc_wanted(self.g)
@@ -601,7 +608,8 @@ class Port:
                 if not src.is_file(): continue
                 rel = src.relative_to(src_root)
                 size = src.stat().st_size
-                if size > self.GLSLC_SMALL and src.suffix.lower() not in ('.nro', '.nrr'):
+                if (size > self.GLSLC_SMALL and src.suffix.lower() not in ('.nro', '.nrr')
+                        and not self.keep_big(rel.as_posix())):
                     big_files.append((rel.as_posix(), size)); continue
                 dest = dst_root / rel; dest.parent.mkdir(parents=True, exist_ok=True)
                 try: os.link(src, dest)
