@@ -86,7 +86,7 @@ static _Atomic int g_set_grid;   // the layout editor's Snap to grid
 static _Atomic int g_set_zone;   // the sticks' touch area: 0 their circles, 1 half the screen each (overlay_layout.h dm_overlay_stick_zone)
 // the menu button in play (issue #397): env.txt's DM_MENU_BUTTON=0 (porter port --no-menu-button) leaves it out, as a control the player hid (dm_overlay_hidden):
 // not drawn and not touchable, on the gamepad and over the pause menu, so its corner of the screen is the game's. Back (the system's back gesture or key) and a
-// controller's Home/Menu key open the menu (handle_event); the layout editor shows it darkened. The external screen's gamepad keeps it (externalOverlay)
+// controller's Menu key open the menu (handle_event), and so does a tap on it; the layout editor shows it darkened. The external screen's gamepad keeps it (externalOverlay)
 static _Atomic int g_menu_btn = 1;
 static _Atomic int g_set_labels = -1;   // a controller's face buttons by their label (1) or their position (0); -1: as env.txt says (pad_labels)
 // the player's own layout (overlay_layout.h dm_overlay_custom): [0] the saved one (settings.txt ui= rows), [1] the layout editor's while it is open; per layout
@@ -1245,13 +1245,52 @@ static void pad_mark_used(int32_t device, int p) {   // p: the player its input 
     atomic_store(&g_overlay, 0);
     dm_haptics_android_device(device);   // the game's rumble goes to player 1's controller
 }
+// Home in play (env.txt's DM_HOME_APP=<package>/<activity>): starts the front end the player named (a launcher such as Play Field Portal) instead of Android's own home, the
+// game left behind it. The component is explicit: an implicit intent would be resolved against this app's package visibility (Android 11 on) and need ZUI's read-apps consent.
+// Unset, Home goes to the system as any key nothing maps does. The menu is closed first: the game would otherwise sit held behind the front end.
+static void launch_home_app(void) {
+    const char *spec = getenv("DM_HOME_APP"), *slash = spec ? strchr(spec, '/') : NULL;
+    char pkg[256], cls[512];
+    if (!spec || !*spec || !g_act || !g_act->vm || !g_act->clazz) { LOG("[input] Home: nothing to start (DM_HOME_APP=%s)", spec ? spec : "(unset)"); return; }
+    if (!slash || slash == spec || !slash[1] || (size_t)(slash - spec) >= sizeof pkg || strlen(slash + 1) + (slash[1] == '.' ? (size_t)(slash - spec) : 0) >= sizeof cls) {
+        LOG("[RED] [input] Home: DM_HOME_APP wants package/activity, got %s", spec); return;
+    }
+    snprintf(pkg, sizeof pkg, "%.*s", (int)(slash - spec), spec);
+    if (slash[1] == '.') snprintf(cls, sizeof cls, "%s%s", pkg, slash + 1); else snprintf(cls, sizeof cls, "%s", slash + 1);
+    LOG("[input] Home: starting %s/%s", pkg, cls);
+    JNIEnv *E = NULL;
+    if ((*g_act->vm)->GetEnv(g_act->vm, (void **)&E, JNI_VERSION_1_6) != JNI_OK) {
+        if ((*g_act->vm)->AttachCurrentThread(g_act->vm, &E, NULL) != JNI_OK) { LOG("[RED] [input] Home: cannot attach to the Java VM"); return; }
+    }
+    do {
+        jclass cA = (*E)->GetObjectClass(E, g_act->clazz); if (jx(E) || !cA) break;
+        jclass cI = (*E)->FindClass(E, "android/content/Intent"); if (jx(E) || !cI) break;
+        jmethodID mNew = (*E)->GetMethodID(E, cI, "<init>", "()V"); if (jx(E) || !mNew) break;
+        jobject it = (*E)->NewObject(E, cI, mNew); if (jx(E) || !it) break;
+        jmethodID mCn = (*E)->GetMethodID(E, cI, "setClassName", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;");
+        jmethodID mFlags = (*E)->GetMethodID(E, cI, "addFlags", "(I)Landroid/content/Intent;");   // FLAG_ACTIVITY_NEW_TASK: the front end in its own task, the game behind it
+        if (jx(E) || !mCn || !mFlags) break;
+        jstring sp = (*E)->NewStringUTF(E, pkg), sc = (*E)->NewStringUTF(E, cls);
+        if (jx(E) || !sp || !sc) break;
+        (*E)->CallObjectMethod(E, it, mCn, sp, sc); if (jx(E)) break;
+        (*E)->CallObjectMethod(E, it, mFlags, (jint)0x10000000); if (jx(E)) break;
+        jmethodID mStart = (*E)->GetMethodID(E, cA, "startActivity", "(Landroid/content/Intent;)V"); if (jx(E) || !mStart) break;
+        (*E)->CallVoidMethod(E, g_act->clazz, mStart, it);
+        if ((*E)->ExceptionCheck(E)) { (*E)->ExceptionDescribe(E); (*E)->ExceptionClear(E); LOG("[RED] [input] Home: startActivity(%s/%s) failed", pkg, cls); break; }
+        LOG("[input] Home: started %s/%s", pkg, cls);
+    } while (0);
+}
 static int handle_event(AInputEvent *e) {
     int32_t src = AInputEvent_getSource(e), type = AInputEvent_getType(e);
     if (type == AINPUT_EVENT_TYPE_KEY) {
         if (atomic_load(&g_tx_on)) return tx_key(e);   // the text entry takes every key while it is open
         int32_t k = AKeyEvent_getKeyCode(e), down = AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN;
-        if (k == AKEYCODE_BACK || k == AKEYCODE_BUTTON_MODE || k == AKEYCODE_MENU) {   // the menu, both ways (Back would otherwise finish the activity, and the game with it)
+        if (k == AKEYCODE_BACK || k == AKEYCODE_MENU) {   // the menu, both ways (Back would otherwise finish the activity, and the game with it)
             if (down && AKeyEvent_getRepeatCount(e) == 0) { if (atomic_load(&g_menu)) menu_close(); else menu_open(k == AKEYCODE_BACK ? -1 : 0); }
+            return 1;
+        }
+        if (k == AKEYCODE_BUTTON_MODE && getenv("DM_HOME_APP")) {   // Home: the front end env.txt names (DM_HOME_APP); unset, it is the system's, below
+            if (down && AKeyEvent_getRepeatCount(e) == 0) { if (atomic_load(&g_menu)) menu_close(); launch_home_app(); }
             return 1;
         }
         uint64_t bit = key_bit(k);
