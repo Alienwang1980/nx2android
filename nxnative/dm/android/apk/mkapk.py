@@ -60,6 +60,12 @@ MANIFEST = ('manifest', [(False, 'package', PKG), (True, 'versionCode', ARGS.ver
     # that reads its RomFS from its files folder runs as before; requestLegacyExternalStorage is ignored from Android 11 with this target SDK
     ('uses-permission', [(True, 'name', 'android.permission.MANAGE_EXTERNAL_STORAGE')], []),
     ('uses-permission', [(True, 'name', 'android.permission.READ_EXTERNAL_STORAGE'), (True, 'maxSdkVersion', 29)], []),
+    # Home (front_android.c launch_system_home): an implicit MAIN/HOME intent starts the player's launcher, as the system's Home would. Android 11+ resolves it against this
+    # app's package visibility, so the launcher must be named here (no read-apps consent, no ZUI prompt; ActivityNotFound without it)
+    ('queries', [], [
+        ('intent', [], [
+            ('action', [(True, 'name', 'android.intent.action.MAIN')], []),
+            ('category', [(True, 'name', 'android.intent.category.HOME')], [])])]),
     ('application', [(True, 'label', LABEL)] + ([(True, 'icon', ('ref', ICON_ID))] if ARGS.icon else []) + [(True, 'hasCode', bool(ARGS.dex)), (True, 'debuggable', not ARGS.release), (True, 'isGame', True), (True, 'extractNativeLibs', True),
         (True, 'requestLegacyExternalStorage', True),
         (True, 'appCategory', 0),   # a game (appCategory game = 0, and the older isGame): Android's game mode and game dashboard, and the device maker's game tools, apply to it

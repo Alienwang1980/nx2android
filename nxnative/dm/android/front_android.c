@@ -1280,6 +1280,53 @@ static void launch_home_app(void) {
         LOG("[input] Home: started %s/%s", pkg, cls);
     } while (0);
 }
+// Home with no DM_HOME_APP: Android's own home, as the system's Home would take the player there (the launcher the user chose, e.g. ZUI's). An implicit MAIN/HOME intent:
+// the launcher's activity is exported, and starting an activity needs no package-visibility consent (only resolving the intent does). The game stays behind it, as it would
+// behind any other front end.
+static void launch_system_home(void) {
+    if (!g_act || !g_act->vm || !g_act->clazz) { LOG("[RED] [input] Home: no activity to start the system home from"); return; }
+    LOG("[input] Home: starting Android's home");
+    JNIEnv *E = NULL;
+    if ((*g_act->vm)->GetEnv(g_act->vm, (void **)&E, JNI_VERSION_1_6) != JNI_OK) {
+        if ((*g_act->vm)->AttachCurrentThread(g_act->vm, &E, NULL) != JNI_OK) { LOG("[RED] [input] Home: cannot attach to the Java VM"); return; }
+    }
+    jclass cA = NULL, cI = NULL; jobject it = NULL; jstring sa = NULL, sc = NULL;
+    do {
+        cA = (*E)->GetObjectClass(E, g_act->clazz); if (jx(E) || !cA) break;
+        cI = (*E)->FindClass(E, "android/content/Intent"); if (jx(E) || !cI) break;
+        jmethodID mNew = (*E)->GetMethodID(E, cI, "<init>", "()V"); if (jx(E) || !mNew) break;
+        it = (*E)->NewObject(E, cI, mNew); if (jx(E) || !it) break;
+        jmethodID mAction = (*E)->GetMethodID(E, cI, "setAction", "(Ljava/lang/String;)Landroid/content/Intent;");
+        jmethodID mCat = (*E)->GetMethodID(E, cI, "addCategory", "(Ljava/lang/String;)Landroid/content/Intent;");
+        jmethodID mFlags = (*E)->GetMethodID(E, cI, "addFlags", "(I)Landroid/content/Intent;");
+        if (jx(E) || !mAction || !mCat || !mFlags) break;
+        sa = (*E)->NewStringUTF(E, "android.intent.action.MAIN");
+        sc = (*E)->NewStringUTF(E, "android.intent.category.HOME");
+        if (jx(E) || !sa || !sc) break;
+        (*E)->CallObjectMethod(E, it, mAction, sa); if (jx(E)) break;
+        (*E)->CallObjectMethod(E, it, mCat, sc); if (jx(E)) break;
+        (*E)->CallObjectMethod(E, it, mFlags, (jint)0x10000000); if (jx(E)) break;   // FLAG_ACTIVITY_NEW_TASK
+        jmethodID mStart = (*E)->GetMethodID(E, cA, "startActivity", "(Landroid/content/Intent;)V"); if (jx(E) || !mStart) break;
+        (*E)->CallVoidMethod(E, g_act->clazz, mStart, it);
+        if ((*E)->ExceptionCheck(E)) {
+            (*E)->ExceptionDescribe(E); (*E)->ExceptionClear(E);
+            LOG("[input] Home: startActivity(MAIN/HOME) failed (an APK without the manifest's queries?); the task goes back instead");
+            jmethodID mMove = (*E)->GetMethodID(E, cA, "moveTaskToBack", "(Z)Z");   // what lies behind the game (its launcher, normally) shows: Home enough when the system's cannot be started
+            if (!jx(E) && mMove) {
+                (*E)->CallBooleanMethod(E, g_act->clazz, mMove, JNI_TRUE);
+                if ((*E)->ExceptionCheck(E)) { (*E)->ExceptionDescribe(E); (*E)->ExceptionClear(E); LOG("[RED] [input] Home: moveTaskToBack failed"); }
+                else LOG("[input] Home: moved the game's task back");
+            }
+            break;
+        }
+        LOG("[input] Home: started Android's home");
+    } while (0);
+    if (sc) (*E)->DeleteLocalRef(E, sc);
+    if (sa) (*E)->DeleteLocalRef(E, sa);
+    if (it) (*E)->DeleteLocalRef(E, it);
+    if (cI) (*E)->DeleteLocalRef(E, cI);
+    if (cA) (*E)->DeleteLocalRef(E, cA);
+}
 static int handle_event(AInputEvent *e) {
     int32_t src = AInputEvent_getSource(e), type = AInputEvent_getType(e);
     if (type == AINPUT_EVENT_TYPE_KEY) {
@@ -1289,8 +1336,12 @@ static int handle_event(AInputEvent *e) {
             if (down && AKeyEvent_getRepeatCount(e) == 0) { if (atomic_load(&g_menu)) menu_close(); else menu_open(k == AKEYCODE_BACK ? -1 : 0); }
             return 1;
         }
-        if (k == AKEYCODE_BUTTON_MODE && getenv("DM_HOME_APP")) {   // Home: the front end env.txt names (DM_HOME_APP); unset, it is the system's, below
-            if (down && AKeyEvent_getRepeatCount(e) == 0) { if (atomic_load(&g_menu)) menu_close(); launch_home_app(); }
+        if (k == AKEYCODE_BUTTON_MODE) {   // Home: the front end env.txt names (DM_HOME_APP), else Android's own home
+            if (down && AKeyEvent_getRepeatCount(e) == 0) {
+                if (atomic_load(&g_menu)) menu_close();
+                const char *spec = getenv("DM_HOME_APP");
+                if (spec && *spec) launch_home_app(); else launch_system_home();
+            }
             return 1;
         }
         uint64_t bit = key_bit(k);
