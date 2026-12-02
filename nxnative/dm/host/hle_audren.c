@@ -87,6 +87,15 @@ HLE_FORCE("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererPar
 static void *g_handle[2];                    // AudioRendererHandle (renderer object, client state)
 static _Atomic int g_open;
 static void *g_render_tt;                    // the render thread (ThreadType from dm_guest_thread_spawn): Close joins it before the SDK tears the renderer down
+// A renderer the game opened as CPU rendering + manual execution itself (MGS Peace Walker: every parameter read as 1/1 at open) is driven by the game's own thread: the game calls
+// ExecuteAudioRendererRendering each frame and reads the mix from a CircularBufferSink (main imports AddCircularBufferSink / ReadCircularBufferSink and plays the result through its own
+// AudioOut). The host must add nothing there: its render thread rendered another 240 frames every 5 ms into the same circular buffer (and signaled the game's renderer event),
+// and the Update catch-up frame added a third stream — about 530 frames a second against the 200 the game's AudioOut takes, so the ring wrapped over unread samples (all sound garbled).
+// Such a game is self-driven on real hardware too: with CPU/manual the DSP never renders, the application has to call Execute itself
+static _Atomic int g_game_driven;
+static pthread_t g_render_th; static _Atomic int g_render_th_up;   // the host's render thread, for attributing renders in the statistics
+static _Atomic uint64_t g_r_host, g_r_game, g_r_catch;            // renders by the host thread / the game's own calls / the Update catch-up
+static __thread int t_catchup;                                    // this render is an Update catch-up frame
 static int16_t g_frame[FRAME_MAX * 2]; static int g_frame_n;   // the latest frame (stereo int16)
 static _Atomic uint64_t g_frames, g_nonsilent;
 enum { CQ = 4 }; static int16_t g_cq[CQ][FRAME_MAX * 2]; static int g_cq_n[CQ]; static _Atomic uint32_t g_cq_head, g_cq_tail;   // output queue of catch-up frames
@@ -113,6 +122,7 @@ static void ev_check(void) {
 static void render_main(void *arg) {
     (void)arg;
     void (*exec)(void *, void *) = gsym("_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE");
+    g_render_th = pthread_self(); atomic_store(&g_render_th_up, 1);
     void *out = dm_pcmout_open(2);
     static int16_t data[NBUF][FRAME_MAX * 2]; static gbuf bufs[NBUF]; gbuf *free_list[NBUF]; int nfree = NBUF;
     for (int i = 0; i < NBUF; i++) { bufs[i] = (gbuf){data[i], sizeof data[i], 0}; free_list[i] = &bufs[i]; }
@@ -168,6 +178,7 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     if (!orig) orig = gsym("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm");
     if (t_in_open) return orig(handle, param, work, sz);
     uint8_t p[P_SIZE]; cpu_manual(p, param);
+    int game_driven = *(const int32_t *)(param + P_DEVICE) == 1 && *(const int32_t *)(param + P_MODE) == 1;
     LOG("audren: OpenAudioRenderer%s rate %d samples per frame %d mix buffers %d submixes %d voices %d sinks %d effects %d splitters %d (original device %d mode %d → CPU / manual) work buffer %p+%#zx",
         ev ? "" : " (no event)", *(int32_t *)param, *(int32_t *)(param + 4), *(int32_t *)(param + 8), *(int32_t *)(param + 0xc), *(int32_t *)(param + 0x10), *(int32_t *)(param + 0x14),
         *(int32_t *)(param + 0x18), *(int32_t *)(param + 0x24), *(int32_t *)(param + P_DEVICE), *(int32_t *)(param + P_MODE), work, sz);
@@ -192,7 +203,9 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     if (atomic_load(&g_open)) { LOG("[RED] audren: a second renderer (the host drives only one)"); return r; }
     g_handle[0] = handle[0]; g_handle[1] = handle[1];
     { void **slot = (void **)handle[1]; uint8_t st = slot && *slot ? ((const uint8_t *)*slot)[0x28] : 0; g_ev_layout = (st == 1 || st == 2) && ev && *slot == ev && !DM_SDK_OLD(dm_sdk_major()); }
+    atomic_store(&g_game_driven, game_driven);
     atomic_store(&g_open, 1);
+    if (game_driven) { LOG("audren: the game opened the renderer in CPU / manual mode itself: its own thread renders the frames and reads the mix from its circular buffer sink, the host adds no render thread and no catch-up frames"); return r; }
     g_render_tt = dm_guest_thread_spawn(render_main, NULL, 9, 0x10000);
     return r;
 }
@@ -204,7 +217,10 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
     static void (*orig)(void *, void *); if (!orig) orig = gsym("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE");
     // Join the render thread first (it checks g_open every round and at most every 10 ms while waiting for the output): it may be inside exec(), which uses the renderer the SDK is about to free.
     // A fixed 20 ms sleep used to stand in for this, and a renderer reopened inside that window ran a second thread over the first one's static buffers
-    if (obj == g_handle[0] && g_render_tt) { atomic_store(&g_open, 0); dm_guest_thread_join(g_render_tt); g_render_tt = NULL; }
+    if (obj == g_handle[0]) {
+        atomic_store(&g_open, 0); atomic_store(&g_game_driven, 0);
+        if (g_render_tt) { dm_guest_thread_join(g_render_tt); g_render_tt = NULL; }   // no host thread for a game-driven renderer
+    }
     void *owned = objmap_del(obj);
     orig(obj, state);
     free(owned);   // the host-backed CPU work buffer (ar_open), after the render thread has joined and the SDK is done
@@ -290,6 +306,7 @@ static int capture(const uint8_t *cl, size_t len, int16_t *dst) {
         LOG("audren: first-frame commands %u, by command ID: %s", ncmd, line);
         if (!hist[g_sink_id & 63] && ncand == 1) { LOG("audren: no command with ID %#x in the command list; the only 0x148-byte command is ID %#x, taking it as DeviceSink", g_sink_id, cand); g_sink_id = cand; }
         else if (!hist[g_sink_id & 63] && !ncand && ncand4 == 1) { LOG("audren: no command with ID %#x in the command list; the only 0x130-byte command is ID %#x, taking it as the SDK 4 DeviceSink", g_sink_id, cand4); g_sink_id = cand4; g_sink4 = 1; }
+        else if (!hist[g_sink_id & 63] && atomic_load(&g_game_driven)) LOG("audren: no DeviceSink (ID %#x) in the command list: the game's mix goes to a circular buffer sink it reads and plays itself", g_sink_id);
         else if (!hist[g_sink_id & 63]) LOG("[RED] audren: no DeviceSink (ID %#x) in the command list, %d commands of %#x bytes: the game will have no sound", g_sink_id, ncand, sink_sz);
     }
     const uint8_t *c = cl + 0x20;
@@ -403,12 +420,17 @@ static Result render_once(uint8_t *sys, int16_t *dst, int *nout) {
     else { cl = cbuf(sys); n = gen(sys, cl, cbsz(sys)); }
     unlock(sys + mu_off);
     atomic_fetch_add(&g_renders, 1);
+    if (t_catchup) atomic_fetch_add(&g_r_catch, 1);
+    else if (atomic_load(&g_render_th_up) && pthread_equal(pthread_self(), g_render_th)) atomic_fetch_add(&g_r_host, 1);
+    else atomic_fetch_add(&g_r_game, 1);
     uint64_t proc[16] __attribute__((aligned(16))) = {0};   // CommandListProcessor (0x58 bytes; 0x60 in SDK 21, whose Process reads +0x58)
     tmax(proc, 0xffffffffu); setup(proc, cl, n); process(proc);
     if (dst) *nout = capture(cl, n, dst);
     // render time per frame (budget: 5 ms per frame): mean / max every 2000 frames
     static uint64_t sum, mx, cnt; uint64_t d = now_ns() - t0; sum += d; if (d > mx) mx = d;
-    if (++cnt == 2000) { LOG("audren: render time mean %.2f ms / max %.2f ms (5 ms budget per frame, last 2000 frames); catch-up renders so far %llu", sum / 2000 / 1e6, mx / 1e6, (unsigned long long)atomic_load(&g_catchups)); sum = mx = cnt = 0; }
+    if (++cnt == 2000) { LOG("audren: render time mean %.2f ms / max %.2f ms (5 ms budget per frame, last 2000 frames); catch-up renders so far %llu; renders: host %llu, game %llu, catch-up %llu",
+                             sum / 2000 / 1e6, mx / 1e6, (unsigned long long)atomic_load(&g_catchups),
+                             (unsigned long long)atomic_load(&g_r_host), (unsigned long long)atomic_load(&g_r_game), (unsigned long long)atomic_load(&g_r_catch)); sum = mx = cnt = 0; }
     pthread_mutex_unlock(&g_render_mu);
     return RES_OK;
 }
@@ -443,7 +465,9 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     // that the game refills once per renderer event, which a catch-up frame does not signal, so the extra frames ran the play position past the refill and replayed the
     // buffer's previous 20 ms: 45% of the output blocks were copies of the block 4 frames earlier, heard as a buzz or stutter in music and voices
     static long long cu_max = -2; if (cu_max == -2) { const char *e = getenv("DM_AUDREN_CATCHUP_FRAMES"); cu_max = e && *e ? atoll(e) : -1; if (cu_max >= 0) LOG("audren: catch-up frames only in the first %lld rendered frames (DM_AUDREN_CATCHUP_FRAMES)", cu_max); }
-    if (last_r != ~0ull && r == last_r && (cu_max < 0 || r < (uint64_t)cu_max)) {
+    // A game-driven renderer (g_game_driven: CPU + manual opened by the game itself) renders in its own thread and reads a circular buffer sink: the host adds no catch-up frame (it would
+    // render an extra stream into the same ring, which the game plays only at its own pace: the ring wraps over unread samples and every sound comes out garbled)
+    if (!atomic_load(&g_game_driven) && last_r != ~0ull && r == last_r && (cu_max < 0 || r < (uint64_t)cu_max)) {
         uint64_t c = atomic_fetch_add(&g_catchups, 1) + 1;
         if (c <= 3) LOG("audren: no frame rendered before update %llu, rendering a catch-up frame first (%llu so far)", (unsigned long long)u, (unsigned long long)c);
         // DM_AUDREN_TRACE: the next 300 catch-ups with the calling thread, the time since the previous update and the frames queued ahead: a late sound thread that then updates
@@ -459,8 +483,10 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
         }
         pthread_mutex_lock(&g_order_mu);   // render and queue as one step against the render thread's choice (render_main); a frame the render thread finished meanwhile counts
         if (atomic_load(&g_renders) == last_r) {
+            t_catchup = 1;
             if (t - atomic_load(&g_cq_head) < CQ) { render_once(sys, g_cq[t % CQ], &g_cq_n[t % CQ]); atomic_store(&g_cq_tail, t + 1); }
             else render_once(sys, NULL, NULL);   // still full (the output stopped): render anyway, output discarded
+            t_catchup = 0;
         }
         pthread_mutex_unlock(&g_order_mu);
     }
