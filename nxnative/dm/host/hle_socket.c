@@ -20,6 +20,9 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
 
 int dm_lan_on(void);   // hle_ldn.c: local play over the LAN is on (DM_LAN=1)
 static int sk_lo(void) { return DM_GAME_SOCK_LOOPBACK && !dm_lan_on(); }   // offline sockets on the loopback interface only (profile sock_loopback, above)
@@ -30,22 +33,36 @@ static int sk_fail(void) { t_skerr = SK_ENETDOWN; return -1; }
 static int sk_seterr(int e) { t_skerr = e; return -1; }
 
 // ---------- offline: Poll / Select with nothing to wait on ----------
-// The host creates no socket offline, so a game's descriptors are all -1, or it passes none. POSIX and Horizon's bsd service ignore negative descriptors and wait out the timeout,
-// returning 0. Failing at once made Dark Souls Remastered's network thread ("NexusRevolution Socket", main+0x92c7c4) spin a core at 100% on Poll(fds, 0, 33 ms), 11,000 calls a second.
-// An endless wait on nothing never returns on hardware; here it returns 0 after 100 ms: a thread in a host hook pauses for a garbage collector (IL2CPP's, hle_thread.c) only once the
-// hook returns, and the caller can still see a shutdown
+// The host creates no socket offline, so a game's descriptors are all -1, or it passes none (or an event descriptor: EventFd works offline, below). POSIX and Horizon's
+// bsd service ignore negative descriptors and wait out the timeout, returning 0. Failing at once made Dark Souls Remastered's network thread ("NexusRevolution Socket",
+// main+0x92c7c4) spin a core at 100% on Poll(fds, 0, 33 ms), 11,000 calls a second. An endless wait on nothing never returns on hardware; here it returns 0 after 100 ms:
+// a thread in a host hook pauses for a garbage collector (IL2CPP's, hle_thread.c) only once the hook returns, and the caller can still see a shutdown
 void dm_guest_sleep_ns(int64_t ns);
 static int sk_idle(int64_t ms) { dm_guest_sleep_ns((ms < 0 ? 100 : ms) * 1000000); return 0; }
 typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
+static int sk_owned(int s);   // a descriptor of the host's table (below): an event descriptor offline, sockets with the LAN on
+static int lan_poll_(void *fds, uint64_t n, int ms);
+static int lan_select_(int nfds, uint64_t *rs, uint64_t *ws, uint64_t *es, const int64_t *tv);
 static int off_poll(void *fds, uint64_t n, int ms) {
     sk_pollfd *p = fds;
-    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0) return sk_fail();
+    int owned = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        if (p[i].fd < 0) continue;
+        if (!sk_owned(p[i].fd)) return sk_fail();
+        owned = 1;
+    }
+    if (owned) return lan_poll_(fds, n, ms);   // event descriptors: the host's poll waits on them (and wakes on EventFdWrite)
     for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
     return sk_idle(ms);
 }
 static int off_select(int nfds, const uint64_t *r, const uint64_t *w, const uint64_t *e, const int64_t *tv) {   // fd_set: 1024 bits; timeval: {i64 seconds, i64 microseconds}
     const uint64_t *sets[3] = {r, w, e};
-    for (int k = 0; k < 3; k++) for (int fd = 0; sets[k] && fd < nfds && fd < 1024; fd++) if (sets[k][fd >> 6] >> (fd & 63) & 1) return sk_fail();
+    int owned = 0;
+    for (int k = 0; k < 3; k++) for (int fd = 0; sets[k] && fd < nfds && fd < 1024; fd++) if (sets[k][fd >> 6] >> (fd & 63) & 1) {
+        if (!sk_owned(fd)) return sk_fail();
+        owned = 1;
+    }
+    if (owned) return lan_select_(nfds, (uint64_t *)r, (uint64_t *)w, (uint64_t *)e, tv);
     return sk_idle(tv ? tv[0] * 1000 + tv[1] / 1000 : -1);
 }
 
@@ -54,14 +71,17 @@ static int lan_trace(void) { static int t = -1; if (t < 0) { const char *e = get
 #define TR(r, fmt, ...) do { if (!lan_trace()) break; if ((r) < 0) LOG("[lan] " fmt " -> %ld errno %d", __VA_ARGS__, (long)(r), t_skerr); else LOG("[lan] " fmt " -> %ld", __VA_ARGS__, (long)(r)); } while (0)
 // ---------- LAN: the guest's descriptors ----------
 #define SK_MAX 256
-static int g_fd[SK_MAX];   // host descriptor + 1 (0 = free); guest descriptors start at 3 as a process's do
+static int g_fd[SK_MAX];    // host descriptor + 1 (0 = free); guest descriptors start at 3 as a process's do
+static int g_efd_w[SK_MAX]; // an event descriptor's second host descriptor + 1 (the pipe's write end, Darwin only), else 0
 static pthread_mutex_t g_fdmu = PTHREAD_MUTEX_INITIALIZER;
-static int fd_new(int h) {
+static int fd_new2(int h, int w) {
     pthread_mutex_lock(&g_fdmu);
-    for (int i = 3; i < SK_MAX; i++) if (!g_fd[i]) { g_fd[i] = h + 1; pthread_mutex_unlock(&g_fdmu); return i; }
-    pthread_mutex_unlock(&g_fdmu); close(h); return sk_seterr(SK_EMFILE);
+    for (int i = 3; i < SK_MAX; i++) if (!g_fd[i]) { g_fd[i] = h + 1; g_efd_w[i] = w + 1; pthread_mutex_unlock(&g_fdmu); return i; }
+    pthread_mutex_unlock(&g_fdmu); close(h); if (w >= 0) close(w); return sk_seterr(SK_EMFILE);
 }
+static int fd_new(int h) { return fd_new2(h, -1); }
 static int fd_host(int s) { return s >= 0 && s < SK_MAX ? g_fd[s] - 1 : -1; }
+static int sk_owned(int s) { return s >= 3 && s < SK_MAX && g_fd[s]; }
 #define HFD(s) int h = fd_host(s); if (h < 0) return sk_seterr(SK_EBADF)
 
 // Host error number → Horizon's (Linux numbering: the same on Android; Darwin's from 35 on are FreeBSD's)
@@ -79,6 +99,61 @@ static int bsd_errno(int e) {
 }
 static int sk_err(void) { return sk_seterr(bsd_errno(errno)); }
 #define SKR(x) do { long r_ = (x); return r_ < 0 ? sk_err() : r_; } while (0)
+
+// ---------- EventFd: a process-local counter descriptor (nn::socket::EventFd = Linux's eventfd) ----------
+// It needs no network, so it answers in both modes: it takes a slot of the host's descriptor table, and Poll / Select / Close / Fcntl serve it through the LAN paths
+// in either mode. gRPC (nn::npln) wakes its poller with one; with the call cut, gRPC found no wakeup descriptor, its event engine selection then had no engine to
+// start ("No event engine could be initialized") and called abort at boot (Metal Gear Solid: Peace Walker, main+0xb82758).
+// Linux has a real eventfd; Darwin has none, so a pipe stands in: writes queue 8 bytes on the write end, a read takes every queued value at once (eventfd's read
+// takes the whole counter). Flags, as the SDK defines them (Yuzu's bsd.cpp: FLAG_SEMAPHORE 1, FLAG_NONBLOCK 4; the Switch gRPC passes 0 and 4): bit 0 semaphore
+// (EFD_SEMAPHORE on Linux; the pipe cannot do it, its reads take all), bit 2 a descriptor whose reads do not block at counter zero.
+static int efd_create_(unsigned long initial, int flags) {
+#ifdef __linux__
+    int h = eventfd((unsigned)initial, EFD_CLOEXEC | (flags & 4 ? EFD_NONBLOCK : 0) | (flags & 1 ? EFD_SEMAPHORE : 0));
+    if (h < 0) return sk_err();
+    return fd_new(h);
+#else
+    int pp[2];
+    if (pipe(pp) < 0) return sk_err();
+    fcntl(pp[1], F_SETFL, fcntl(pp[1], F_GETFL) | O_NONBLOCK);   // a full pipe fails the wakeup instead of blocking its writer
+    if (flags & 4) fcntl(pp[0], F_SETFL, fcntl(pp[0], F_GETFL) | O_NONBLOCK);
+    if (initial) { uint64_t v = initial; if (write(pp[1], &v, sizeof v) != (ssize_t)sizeof v) { close(pp[0]); close(pp[1]); return sk_err(); } }
+    return fd_new2(pp[0], pp[1]);
+#endif
+}
+static int efd_read_(int s, unsigned long *v) {
+    int h = fd_host(s);
+    if (h < 0) return sk_seterr(SK_EBADF);
+    if (!v) return sk_seterr(SK_EINVAL);
+    uint64_t x = 0;
+    ssize_t r = read(h, &x, sizeof x);
+    if (r < 0) return sk_err();
+    if (r != (ssize_t)sizeof x) return sk_seterr(SK_EINVAL);
+#ifndef __linux__
+    struct pollfd more = {h, POLLIN, 0};
+    while (poll(&more, 1, 0) > 0 && (more.revents & POLLIN)) {   // what was queued while we read is part of the counter
+        uint64_t y;
+        if (read(h, &y, sizeof y) != (ssize_t)sizeof y) break;
+        x += y;
+    }
+#endif
+    *v = (unsigned long)x;
+    return 0;
+}
+static int efd_write_(int s, unsigned long v) {
+    int h = fd_host(s);
+    if (h < 0) return sk_seterr(SK_EBADF);
+    if (v == ~0ul) return sk_seterr(SK_EINVAL);   // eventfd refuses UINT64_MAX
+    uint64_t x = v;
+#ifdef __linux__
+    if (write(h, &x, sizeof x) != (ssize_t)sizeof x) return sk_err();
+#else
+    pthread_mutex_lock(&g_fdmu); int w = s >= 0 && s < SK_MAX ? g_efd_w[s] - 1 : -1; pthread_mutex_unlock(&g_fdmu);
+    if (w < 0) return sk_seterr(SK_EBADF);
+    if (write(w, &x, sizeof x) != (ssize_t)sizeof x) return sk_err();
+#endif
+    return 0;
+}
 
 // sockaddr_in as Horizon has it: {u8 len, u8 family (2), be16 port, be32 address, 8 zero bytes}. Only IPv4: the bsd service of a Switch has no IPv6
 typedef struct { uint8_t len, family; uint16_t port; uint32_t addr; uint8_t zero[8]; } nx_sin;
@@ -155,8 +230,12 @@ static int lan_socket_(int fam, int type, int proto) {
     return s;
 }
 static int lan_close_(int s) {
-    pthread_mutex_lock(&g_fdmu); int h = fd_host(s); if (h >= 0) g_fd[s] = 0; pthread_mutex_unlock(&g_fdmu);
+    pthread_mutex_lock(&g_fdmu);
+    int h = fd_host(s), w = s >= 3 && s < SK_MAX ? g_efd_w[s] - 1 : -1;
+    if (h >= 0) { g_fd[s] = 0; g_efd_w[s] = 0; }
+    pthread_mutex_unlock(&g_fdmu);
     if (h < 0) return sk_seterr(SK_EBADF);
+    if (w >= 0) close(w);
     SKR(close(h));
 }
 static int lan_bind_(int s, const void *a, unsigned n) {
@@ -301,8 +380,8 @@ HLE_FORCE("nnsocketListen", WHY, int, h_nsk_Listen, int s, int n) { return LAN ?
 HLE_FORCE("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", WHY, int, h_sk_Accept, int s, void *a, unsigned *n) { return LAN ? lan_accept(s, a, n) : sk_fail(); }
 HLE_FORCE("_ZN2nn6socket6AcceptEiP8sockaddrPj", WHY, int, h_sk_Accept2, int s, void *a, unsigned *n) { return LAN ? lan_accept(s, a, n) : sk_fail(); }
 HLE_FORCE("nnsocketAccept", WHY, int, h_nsk_Accept, int s, void *a, unsigned *n) { return LAN ? lan_accept(s, a, n) : sk_fail(); }
-HLE_FORCE("_ZN2nn6socket5CloseEi", WHY, int, h_sk_Close, int s) { return LAN ? lan_close(s) : sk_fail(); }
-HLE_FORCE("nnsocketClose", WHY, int, h_nsk_Close, int s) { return LAN ? lan_close(s) : sk_fail(); }
+HLE_FORCE("_ZN2nn6socket5CloseEi", WHY, int, h_sk_Close, int s) { return LAN || sk_owned(s) ? lan_close(s) : sk_fail(); }
+HLE_FORCE("nnsocketClose", WHY, int, h_nsk_Close, int s) { return LAN || sk_owned(s) ? lan_close(s) : sk_fail(); }
 HLE_FORCE("_ZN2nn6socket8ShutdownEii", WHY, int, h_sk_Shutdown, int s, int how) { return LAN ? lan_shutdown(s, how) : sk_fail(); }
 HLE_FORCE("nnsocketShutdown", WHY, int, h_nsk_Shutdown, int s, int how) { return LAN ? lan_shutdown(s, how) : sk_fail(); }
 HLE_FORCE("_ZN2nn6socket11GetPeerNameEiPNS0_8SockAddrEPj", WHY, int, h_sk_GetPeerName, int s, void *a, unsigned *n) { return LAN ? lan_name(s, a, n, 1) : sk_fail(); }
@@ -317,9 +396,9 @@ HLE_FORCE("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", WHY, int, h_
 HLE_FORCE("_ZN2nn6socket10SetSockOptEiiiPKvj", WHY, int, h_sk_SetSockOpt2, int s, int l, int o, const void *v, unsigned n) { return LAN ? lan_setsockopt(s, l, o, v, n) : sk_fail(); }
 HLE_FORCE("nnsocketSetSockOpt", WHY, int, h_nsk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return LAN ? lan_setsockopt(s, l, o, v, n) : sk_fail(); }
 // Fcntl is variadic: on the Switch its third argument is in w2 like a fixed one
-HLE_FORCE("_ZN2nn6socket5FcntlEiNS0_12FcntlCommandEz", WHY, int, h_sk_Fcntl, int s, int c, int v) { return LAN ? lan_fcntl(s, c, v) : sk_fail(); }
-HLE_FORCE("_ZN2nn6socket5FcntlEiiz", WHY, int, h_sk_Fcntl2, int s, int c, int v) { return LAN ? lan_fcntl(s, c, v) : sk_fail(); }
-HLE_FORCE("nnsocketFcntl", WHY, int, h_nsk_Fcntl, int s, int c, int v) { return LAN ? lan_fcntl(s, c, v) : sk_fail(); }
+HLE_FORCE("_ZN2nn6socket5FcntlEiNS0_12FcntlCommandEz", WHY, int, h_sk_Fcntl, int s, int c, int v) { return LAN || sk_owned(s) ? lan_fcntl(s, c, v) : sk_fail(); }
+HLE_FORCE("_ZN2nn6socket5FcntlEiiz", WHY, int, h_sk_Fcntl2, int s, int c, int v) { return LAN || sk_owned(s) ? lan_fcntl(s, c, v) : sk_fail(); }
+HLE_FORCE("nnsocketFcntl", WHY, int, h_nsk_Fcntl, int s, int c, int v) { return LAN || sk_owned(s) ? lan_fcntl(s, c, v) : sk_fail(); }
 HLE_FORCE("_ZN2nn6socket4PollEPNS0_6PollFdEmi", "offline: waits out the timeout when there is nothing to wait on, else fails; the host's poll with the LAN on", int, h_sk_Poll,
           void *f, uint64_t n, int t) { return LAN ? lan_poll(f, n, t) : off_poll(f, n, t); }
 HLE_FORCE("_ZN2nn6socket4PollEP6pollfdmi", "offline: waits out the timeout when there is nothing to wait on, else fails; the host's poll with the LAN on", int, h_sk_Poll2,
@@ -347,9 +426,10 @@ HLE_FORCE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", WHY, long,
 HLE_FORCE("_ZN2nn6socket6SendToEiPKvmiPK8sockaddrj", WHY, long, h_sk_SendTo2, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { return LAN ? lan_sendto(s, b, n, f, a, al) : sk_fail(); }
 HLE_FORCE("nnsocketRecvMsg", "bsd socket service (cut)", int, h_nsk_RecvMsg, void) { return sk_fail(); }
 HLE_FORCE("nnsocketSendMsg", "bsd socket service (cut)", int, h_nsk_SendMsg, void) { return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", "bsd socket service (cut)", int, h_sk_EventFd, unsigned long v, int f) { (void)v; (void)f; return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket11EventFdReadEiPm", "bsd socket service (cut)", int, h_sk_EventFdRead, int s, unsigned long *v) { (void)s; (void)v; return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket12EventFdWriteEim", "bsd socket service (cut)", int, h_sk_EventFdWrite, int s, unsigned long v) { (void)s; (void)v; return sk_fail(); }
+// EventFd: a process-local counter descriptor, no bsd session needed (the Linux eventfd), so it works offline too. gRPC's poll engine waits on it through Poll / Select
+HLE_FORCE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", "a process-local counter descriptor (Linux eventfd); no network", int, h_sk_EventFd, unsigned long v, int f) { return efd_create_(v, f); }
+HLE_FORCE("_ZN2nn6socket11EventFdReadEiPm", "reads the counter, blocking at zero unless non-blocking (Linux eventfd)", int, h_sk_EventFdRead, int s, unsigned long *v) { return efd_read_(s, v); }
+HLE_FORCE("_ZN2nn6socket12EventFdWriteEim", "adds to the counter and wakes its pollers (Linux eventfd)", int, h_sk_EventFdWrite, int s, unsigned long v) { return efd_write_(s, v); }
 HLE_FORCE("_ZN2nn6socket17ResolverGetOptionEPNS0_14ResolverOptionENS0_17ResolverOptionKeyE", "resolver (cut)", int, h_sk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }
 HLE_FORCE("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", "resolver (cut)", int, h_sk_ResSet, const void *o) { (void)o; return sk_fail(); }
 HLE_FORCE("nnsocketResolverGetOption", "resolver (cut)", int, h_nsk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }

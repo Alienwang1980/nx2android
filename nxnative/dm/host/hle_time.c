@@ -87,6 +87,11 @@ HLE_FORCE("_ZN2nn4time23StandardUserSystemClock21GetSystemClockContextEPNS0_18Sy
     pthread_mutex_unlock(&mu);
     return RES_OK;
 }
+// The network clock's context: AdjustableNetworkSystemClock::Adjust reads it from the time service and hands it to the SDK's own MonotonicSystemClock once at first use. The host
+// opened no time service, so the SDK's reader returned Result 0x74 and Adjust aborted (sdk+0x42c55c, Metal Gear Solid: Peace Walker). Offline the network clock is the host's, as the
+// user clock above (StandardNetworkSystemClock::GetCurrentTime), so its context is that same user clock context
+HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock21GetSystemClockContextEPNS0_18SystemClockContextE", "network clock context (time service): the host's user clock over its steady clock, as the user clock",
+          Result, h_time_NetGetContext, uint8_t *out) { return h_time_GetContext(out); }
 HLE_FORCE("_ZN2nn4time23StandardUserSystemClock3nowEv", "user clock → host time()", int64_t, h_time_now, void) {
     int64_t ft = fixed_time(); return ft >= 0 ? ft : host_now(); }
 HLE_FORCE("_ZN2nn4time23StandardUserSystemClock9to_time_tERKNSt3__16chrono10time_pointINS0_17SystemClockTraitsENS3_8durationIlNS2_5ratioILl1ELl1EEEEEEE",
