@@ -61,21 +61,39 @@ static class P {
         bool manifest = Array.IndexOf(a, "--manifest") >= 0; a = Array.FindAll(a, s => s != "--manifest");
         g_allow = Array.IndexOf(a, "--allow-damaged") >= 0; a = Array.FindAll(a, s => s != "--allow-damaged");
         string verArg = null;   // --version N (--merged): extract exactly the update whose content meta says version N; 0 = the base game alone. Without it, the newest patch
+        ulong? progArg = null;   // --program <title ID hex>: extract that program of a multi-program application (MGS2: program 1 is the game, program 0 its launcher)
         var kept = new List<string>(a.Length);
         for (int i = 0; i < a.Length; i++) {
             if (a[i] == "--version") { if (i + 1 >= a.Length) { Console.Error.WriteLine("[RED] --version needs a number"); return 2; } verArg = a[i + 1]; i++; continue; }
+            if (a[i] == "--program") {
+                if (i + 1 >= a.Length) { Console.Error.WriteLine("[RED] --program needs a title ID (hex)"); return 2; }
+                try { progArg = Convert.ToUInt64(a[i + 1], 16); } catch (Exception) { Console.Error.WriteLine($"[RED] --program's title ID must be a hex number: {a[i + 1]}"); return 2; }
+                i++; continue;
+            }
             kept.Add(a[i]);
         }
         a = kept.ToArray();
-        if (a.Length < 4) { Console.Error.WriteLine("usage: nx_extract <prod.keys> <base.nsp> <update.nsp|-> <out dir> [base RomFS dir] [--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --merged <dump> <out dir> [--version N] [base RomFS dir] [--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --aoc <dlc.nsp> <out dir>\n       nx_extract <prod.keys> --aoc <dump> <out dir> <DLC title id hex>\n       nx_extract <prod.keys> --sysdata <firmware dir> <title id> <out dir>"); return 2; }
+        if (a.Length >= 3 && a[1] == "--list") { ListNcas(ExternalKeyReader.ReadKeyFile(a[0]), a[2]); return 0; }
+        if (a.Length < 4) { Console.Error.WriteLine("usage: nx_extract <prod.keys> <base.nsp> <update.nsp|-> <out dir> [--program <title id hex>] [base RomFS dir] [--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --list <nsp>\n       nx_extract <prod.keys> --merged <dump> <out dir> [--version N] [base RomFS dir] [--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --aoc <dlc.nsp> <out dir>\n       nx_extract <prod.keys> --aoc <dump> <out dir> <DLC title id hex>\n       nx_extract <prod.keys> --sysdata <firmware dir> <title id> <out dir>"); return 2; }
         KeySet ks = ExternalKeyReader.ReadKeyFile(a[0]);
         if (a[1] == "--aoc") return Aoc(ks, a[2], a[3], a.Length > 4 ? a[4] : null);
         if (a[1] == "--sysdata") { if (a.Length < 5) { Console.Error.WriteLine("usage: nx_extract <prod.keys> --sysdata <firmware dir> <title id> <out dir>"); return 2; } return SysData(ks, a[2], Convert.ToUInt64(a[3], 16), a[4]); }
         if (a[1] == "--merged") return Merged(ks, a[2], a[3], a.Length > 4 ? a[4] : null, manifest, verArg);
         var basePkg = OpenNsp(ks, a[1]); var updPkg = a[2] == "-" ? null : OpenNsp(ks, a[2]);
-        Nca baseProg = Pick(basePkg, NcaContentType.Program) ?? throw new Exception("no Program NCA in the base NSP");
-        Nca updProg = updPkg == null ? null : Pick(updPkg, NcaContentType.Program, baseProg.Header.TitleId) ?? throw new Exception("no Program NCA of the base game's program in the update NSP");
-        Nca ctrl = Pick(updPkg ?? basePkg, NcaContentType.Control, baseProg.Header.TitleId);
+        Nca baseProg, updProg, ctrl;
+        if (progArg is ulong pid) {
+            var allUpd = updPkg ?? basePkg;
+            Nca full = basePkg.Where(e => e.Nca.Header.ContentType == NcaContentType.Program && e.Nca.Header.TitleId == pid).Select(e => e.Nca).FirstOrDefault(n => !IsPatch(n));
+            Nca up = allUpd.Where(e => e.Nca.Header.ContentType == NcaContentType.Program && e.Nca.Header.TitleId == pid).Select(e => e.Nca).FirstOrDefault(n => n != full);
+            if (full != null) { baseProg = full; updProg = up; }
+            else if (up != null) { baseProg = up; updProg = up; }   // an update can add a whole program (MGS2's program 1): its sections are self-contained. LibHac applies a relocation map only through OpenStorageWithPatch, so the update NCA is passed as both the base and the patch
+            else throw new Exception($"no Program NCA of {pid:x16} to extract");
+            ctrl = Pick(updPkg ?? basePkg, NcaContentType.Control, pid) ?? Pick(updPkg ?? basePkg, NcaContentType.Control);
+        } else {
+            baseProg = Pick(basePkg, NcaContentType.Program) ?? throw new Exception("no Program NCA in the base NSP");
+            updProg = updPkg == null ? null : Pick(updPkg, NcaContentType.Program, baseProg.Header.TitleId) ?? throw new Exception("no Program NCA of the base game's program in the update NSP");
+            ctrl = Pick(updPkg ?? basePkg, NcaContentType.Control, baseProg.Header.TitleId);
+        }
         return ExtractTitles(baseProg, updProg, ctrl, a[3], a.Length > 4 ? a[4] : null, manifest);
     }
 
@@ -197,15 +215,30 @@ static class P {
                 Nca nca;
                 try { nca = new Nca(ks, st); }
                 catch (InvalidDataException x) { throw new NcaOpenException(path, e.Name, x); }
-                ncas.Add(new NcaEntry(e.Name, nca));
+                st.GetSize(out long esize).ThrowIfFailure();
+                ncas.Add(new NcaEntry(e.Name, nca, esize));
             }
         }
         return ncas;
     }
     // An NCA of a container, kept with its entry name: the content metas name NCAs by content ID, which is the entry's file name
     sealed class NcaEntry {
-        public string Name; public Nca Nca;
-        public NcaEntry(string name, Nca nca) { Name = name; Nca = nca; }
+        public string Name; public Nca Nca; public long Size;
+        public NcaEntry(string name, Nca nca, long size) { Name = name; Nca = nca; Size = size; }
+    }
+    // --list: every NCA of a container with what --program and --aoc need to pick one: title ID, content type, patch flag, size, and each enabled section (size, patch flag)
+    static void ListNcas(KeySet ks, string path) {
+        Console.WriteLine($"# {Path.GetFileName(path)}");
+        Console.WriteLine("content id\ttitle id\ttype\tpatch\tbytes\tsections");
+        foreach (var e in OpenNsp(ks, path)) {
+            var secs = new List<string>();
+            for (int i = 0; i < 4; i++)
+                if (e.Nca.Header.IsSectionEnabled(i)) secs.Add($"{i}:{e.Nca.Header.GetSectionSize(i)}{(e.Nca.Header.GetFsHeader(i).IsPatchSection() ? "p" : "")}");
+            Console.WriteLine($"{Path.GetFileNameWithoutExtension(e.Name)}\t{e.Nca.Header.TitleId:x16}\t{e.Nca.Header.ContentType}\t{(IsPatch(e.Nca) ? "yes" : "no")}\t{e.Size}\t{string.Join(",", secs)}");
+        }
+        foreach (var m in Cnmts(OpenNsp(ks, path)))
+            foreach (var c in m.ContentEntries)
+                Console.WriteLine($"meta {m.TitleId:x16} {m.Type} v{m.TitleVersion.Version}\t{c.Type}\t{Convert.ToHexString(c.NcaId).ToLowerInvariant()}\t{c.Size}");
     }
     // A multi-program application has a Program and a Control NCA per program index (ROMANCE OF THE THREE KINGDOMS 8 REMAKE: its update 1.1.3 adds a whole second program,
     // title ID …0001, beside the game's patch, …0000): with no title ID the lowest one (program index 0, the game), else the NCA of that title ID
