@@ -158,6 +158,13 @@ HLE_FORCE_IF("DM_NGC_CHINA_PASSTHROUGH", "_ZN2nn3ngc46MaskProfanityWordsInTextFo
     if (!text) return 0x692;
     return strnlen(text, 0x401) > 0x400 ? 0x892 : 0;
 }
+// METAL GEAR SOLID: Peace Walker checks the player name with the China-region check as well (main+0x4cabc, after the ProfanityFilter one); the SDK's version filters through ngct:u, which the host does not serve
+// (a nn::diag abort 0xe15 at sdk+0x54e8b8). The UTF-8 text is taken as it is; never a hit, same result codes as the mask function
+HLE_FORCE_IF("DM_NGC_CHINA_PASSTHROUGH", "_ZN2nn3ngc47CheckProfanityWordsInTextForPlatformRegionChinaEPbPKc", "China-region profanity check through ngct:u; never a hit", Result, h_ngc_CheckChina, uint8_t *out, const char *text) {
+    if (out) *out = 0;
+    if (!text) return 0x692;
+    return strnlen(text, 0x401) > 0x400 ? 0x892 : 0;
+}
 
 // ---------- nsd server name resolution / pctl free communication: networking, out of scope ----------
 // Free communication is allowed with local play over the LAN on (hle_ldn.c): Animal Crossing: New Horizons' airport otherwise asks for "Communicating with Others" in Parental Controls
