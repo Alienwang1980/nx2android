@@ -952,17 +952,25 @@ static uint8_t *cmd_alloc(cmd_t *o, uint32_t size) { return cmd_alloc_keep(o, si
 // A recording starts with its first command, as in NVN: no BEGIN record, so an empty recording takes only its END. Games size command memory by GetCommandMemoryUsed
 // (nvn_obj.h draw_rec): Breath of the Wild sums one scratch recording per mesh and per shape and render pass into each model's prerecorded commands, and with an
 // 8-byte BEGIN on each of several hundred recordings a model came out a 4 KB page over its resource size table entry
+// DM_NVN_CBLOG: one line per BeginRecording / EndRecording / Barrier with the guest call site (the thunk tail-jumps, so the return address in these functions is the game's),
+// for a recording state machine that does not pair up. The first 400 of each are logged: enough for the first frames, bounded for a long run.
+static int reclog_on(void) { static int v = -1; if (v < 0) v = getenv("DM_NVN_CBLOG") != NULL; return v; }
+static int reclog_take(void) { static _Atomic uint64_t n; return atomic_fetch_add(&n, 1) < 400; }
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
-    if (o->recording) LOG("[RED] BeginRecording re-entered");
+    int was = o->recording;
+    if (was) LOG("[RED] BeginRecording re-entered");
+    if (reclog_on() && reclog_take()) { char at[96]; crash_addr_str(at, sizeof at, (uint64_t)__builtin_return_address(0)); LOG("[nvn] rec BEGIN cmd=%p state %d from %s", (void *)c, was, at); }
     // Each control-owned recording needs its own host chain and guest anchor. Multiple cached handles must not share an overflow segment reclaimed by just one handle's control range.
     if (!o->recording && o->host_control) { o->cur = o->end = NULL; o->ctl_anchor = 0; }
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
 }
 NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
     cmd_t *o = CB(c);
+    int was = o->recording;
     uint8_t *p = cmd_alloc_keep(o, 8, 0); put_hdr(p, OP_END, 8);   // nothing follows: the END may take the segment's last bytes
     o->recording = 0;
+    if (reclog_on() && reclog_take()) { char at[96]; crash_addr_str(at, sizeof at, (uint64_t)__builtin_return_address(0)); LOG("[nvn] rec END cmd=%p state %d begin %p end-at %p from %s", (void *)c, was, (void *)o->begin, (void *)p, at); }
     return (NVNcommandHandle)o->begin;
 }
 NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
@@ -1181,7 +1189,15 @@ NVN(nvnCommandBufferDispatchCompute, void, NVNcommandBuffer *c, int x, int y, in
 NVN(nvnCommandBufferDispatchComputeIndirect, void, NVNcommandBuffer *c, NVNbufferAddress ind) {
     *REC(c, OP_DISPATCH, p_dispatch) = (p_dispatch){0, 0, 0, (uint64_t)__builtin_return_address(0), ind};
 }
-NVN(nvnCommandBufferBarrier, void, NVNcommandBuffer *c, int bits) { *(int32_t *)rec(c, OP_BARRIER, 8) = bits; }
+NVN(nvnCommandBufferBarrier, void, NVNcommandBuffer *c, int bits) {
+    if (!c) {   // the game ended a pass with no command buffer of its own: there is nothing to record the barrier into, so log it and go on
+        char at[96]; crash_addr_str(at, sizeof at, (uint64_t)__builtin_return_address(0));
+        static int n; if (n++ < 40) LOG("[RED] CommandBufferBarrier(NULL, %d) from %s: skipped", bits, at);
+        return;
+    }
+    if (reclog_on() && reclog_take()) { char at[96]; crash_addr_str(at, sizeof at, (uint64_t)__builtin_return_address(0)); LOG("[nvn] rec BARRIER cmd=%p bits %d from %s", (void *)c, bits, at); }
+    *(int32_t *)rec(c, OP_BARRIER, 8) = bits;
+}
 NVN(nvnCommandBufferSetTexturePool, void, NVNcommandBuffer *c, const NVNtexturePool *p) { REC(c, OP_SET_TEX_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->tex_base = dpool_base(g_tpb, g_ntpb, p); }
 NVN(nvnCommandBufferSetSamplerPool, void, NVNcommandBuffer *c, const NVNsamplerPool *p) { REC(c, OP_SET_SAMP_POOL, p_set_pool)->pool = (const dpool_t *)p; CB(c)->samp_base = dpool_base(g_spb, g_nspb, p); }
 
