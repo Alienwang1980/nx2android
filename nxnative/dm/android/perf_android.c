@@ -206,6 +206,21 @@ static int pin_set(int which, char *l, size_t ln, long *hi) {
     for (long c = 0; c < n; c++) if (!which || (which == 1 ? mhz[c] == top : mhz[c] > lo)) { CPU_SET(c, &set); if (o < ln) o += (size_t)snprintf(l + o, ln - o, " %ld", c); }
     return sched_setaffinity(0, sizeof set, &set) ? -1 : 0;
 }
+// DM_PIN_GUEST (start-up): every guest thread — and the host's main thread, which runs the guest main — kept to the big cores (big: every core above the lowest
+// maximum clock; prime: the cores of the highest maximum clock) instead of being left to the scheduler. EAS keeps a game whose threads each use little of a core
+// on the little cores: on a Helio G90T (ARBOR GT78-VN) the whole process ran on the six A55s (about 0.7 cores in all) with both A76s idle while the guest main
+// thread was what held each frame. Called from guest_thread_init (thread.c) on every guest thread.
+void dm_perf_pin_guest_thread(void) {
+    static _Atomic int mode = -1;   // 0 off, 1 prime, 2 big
+    int m = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (m < 0) { const char *e = getenv("DM_PIN_GUEST"); m = e && !strcmp(e, "prime") ? 1 : e && *e && strcmp(e, "0") && strcmp(e, "off") ? 2 : 0; atomic_store(&mode, m); }
+    if (!m) return;
+    char l[160]; long hi; int r = pin_set(m, l, sizeof l, &hi), err = errno;
+    static _Atomic int said_no, said_ok;
+    if (r == -2) { if (!atomic_exchange(&said_no, 1)) LOG("[perf] DM_PIN_GUEST: the cores' clocks are unknown or all alike, not pinned"); return; }
+    if (r) { if (!atomic_exchange(&said_no, 1)) LOG("[perf] DM_PIN_GUEST: sched_setaffinity refused CPUs%s (%s)", l, strerror(err)); return; }
+    if (!atomic_exchange(&said_ok, 1)) LOG("[perf] guest threads on CPUs%s (%s, up to %ld MHz)", l, m == 1 ? "prime" : "big", hi);
+}
 // DM_PIN_REPLAY=need: the replay thread starts on every core and goes to the prime cores only while its mean time a frame (dm_perf_frame_cost) is over
 // PIN_ON_NS, and back to every core once it has stayed under PIN_OFF_NS for 20 s. Pinned for good (prime), a fast device pays for cores it does not need: an
 // AYN Odin 3 (Snapdragon 8 Elite) replayed Breath of the Wild's 4,000-5,000 draws in 4-6 ms a frame on them, and its two prime cores ran at 90 C with the

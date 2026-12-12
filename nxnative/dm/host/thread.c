@@ -5,11 +5,13 @@
 #define TLR_SIZE 0x200
 #define THREAD_OBJ_SIZE 0x400
 extern void dm_gate(void);            // entry.S: common gate entry
+__attribute__((weak)) void dm_perf_pin_guest_thread(void) {}   // Android (perf_android.c): the guest thread's CPU placement (DM_PIN_GUEST)
 static pthread_key_t g_keyown;   // raw pointers of the TLS block / thread-local region this thread allocated (see the end of guest_thread_init)
 static pthread_once_t g_keyown_once = PTHREAD_ONCE_INIT;
 static void own_free(void *p) { void **own = p; free(own[0]); free(own[1]); free(own); }
 static void own_key_init(void) { if (pthread_key_create(&g_keyown, own_free)) die("cannot create the free key for thread-local blocks"); }
 void guest_thread_init(void) {
+    dm_perf_pin_guest_thread();
     dm_tsd_set(g_keygate, (void *)dm_gate);
     dm_tsd_set(g_key18, 0);
     // The TLS block and the thread-local region are freed when the thread exits. The guest overwrites the slots of the TLS / thread-local-region keys (it sets its own thread pointer), so they cannot be freed by the current value in the key:
