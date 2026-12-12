@@ -74,11 +74,11 @@ static class P {
         }
         a = kept.ToArray();
         if (a.Length >= 3 && a[1] == "--list") { ListNcas(ExternalKeyReader.ReadKeyFile(a[0]), a[2]); return 0; }
-        if (a.Length < 4) { Console.Error.WriteLine("usage: nx_extract <prod.keys> <base.nsp> <update.nsp|-> <out dir> [--program <title id hex>] [base RomFS dir] [--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --list <nsp>\n       nx_extract <prod.keys> --merged <dump> <out dir> [--version N] [base RomFS dir] [--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --aoc <dlc.nsp> <out dir>\n       nx_extract <prod.keys> --aoc <dump> <out dir> <DLC title id hex>\n       nx_extract <prod.keys> --sysdata <firmware dir> <title id> <out dir>"); return 2; }
+        if (a.Length < 4) { Console.Error.WriteLine("usage: nx_extract <prod.keys> <base.nsp> <update.nsp|-> <out dir> [--program <title id hex>] [base RomFS dir] [--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --list <nsp>\n       nx_extract <prod.keys> --merged <dump> <out dir> [--version N] [--program <title id hex>] [base RomFS dir] [--manifest] [--allow-damaged]\n       nx_extract <prod.keys> --aoc <dlc.nsp> <out dir>\n       nx_extract <prod.keys> --aoc <dump> <out dir> <DLC title id hex>\n       nx_extract <prod.keys> --sysdata <firmware dir> <title id> <out dir>"); return 2; }
         KeySet ks = ExternalKeyReader.ReadKeyFile(a[0]);
         if (a[1] == "--aoc") return Aoc(ks, a[2], a[3], a.Length > 4 ? a[4] : null);
         if (a[1] == "--sysdata") { if (a.Length < 5) { Console.Error.WriteLine("usage: nx_extract <prod.keys> --sysdata <firmware dir> <title id> <out dir>"); return 2; } return SysData(ks, a[2], Convert.ToUInt64(a[3], 16), a[4]); }
-        if (a[1] == "--merged") return Merged(ks, a[2], a[3], a.Length > 4 ? a[4] : null, manifest, verArg);
+        if (a[1] == "--merged") return Merged(ks, a[2], a[3], a.Length > 4 ? a[4] : null, manifest, verArg, progArg);
         var basePkg = OpenNsp(ks, a[1]); var updPkg = a[2] == "-" ? null : OpenNsp(ks, a[2]);
         Nca baseProg, updProg, ctrl;
         if (progArg is ulong pid) {
@@ -284,9 +284,10 @@ static class P {
     // NcaId, Size and Type, so the CNMT's IdOffset byte that names the index cannot be read through it; the index comes from the content: a program entry's NCA's title ID is the base
     // title ID + the index, so among a meta's Program entries the lowest NCA title ID is program 0 (a patch meta's program 0 carries the base game's title ID). A meta with one entry
     // of the type needs no NCA at all
-    static CnmtContentEntry EntryOf(Cnmt m, LibHac.Ncm.ContentType t, List<NcaEntry> ncas) {
+    static CnmtContentEntry EntryOf(Cnmt m, LibHac.Ncm.ContentType t, List<NcaEntry> ncas, ulong? id = null) {
         var cands = m?.ContentEntries.Where(c => c.Type == t).ToArray() ?? Array.Empty<CnmtContentEntry>();
         if (cands.Length == 0) return null;
+        if (id is ulong pid) return cands.FirstOrDefault(c => (ncas.FirstOrDefault(e => Path.GetFileNameWithoutExtension(e.Name).Equals(Convert.ToHexString(c.NcaId), StringComparison.OrdinalIgnoreCase))?.Nca.Header.TitleId ?? 0) == pid);
         if (cands.Length == 1) return cands[0];
         return cands.OrderBy(c => ncas.FirstOrDefault(e => Path.GetFileNameWithoutExtension(e.Name).Equals(Convert.ToHexString(c.NcaId), StringComparison.OrdinalIgnoreCase))?.Nca.Header.TitleId ?? ulong.MaxValue).First();
     }
@@ -294,7 +295,7 @@ static class P {
     // A merged dump ("(1G+1U)"): base game, update and DLC NCAs beside one another in one container. NCA headers cannot pick them: an update's program and control NCAs carry the
     // base game's title ID, so base and update both read …000. The content metas decide: the application CNMT's entries are the base's NCAs, the newest patch CNMT's the update's
     // (when a card holds several updates, the older ones' NCAs stay unused). The DLC is extracted with --aoc and its title ID. Everything after the picking is ExtractTitles, as always
-    static int Merged(KeySet ks, string path, string outDir, string cmpDir, bool manifest, string verArg) {
+    static int Merged(KeySet ks, string path, string outDir, string cmpDir, bool manifest, string verArg, ulong? progArg) {
         var entries = OpenNsp(ks, path);
         var metas = Cnmts(entries);
         foreach (var m in metas) Console.WriteLine($"content meta {m.TitleId:x16} type {m.Type} version {m.TitleVersion.Version}");
@@ -309,13 +310,20 @@ static class P {
             }
         }
         NcaEntry of(byte[] id) => id == null ? null : entries.FirstOrDefault(e => Path.GetFileNameWithoutExtension(e.Name).Equals(Convert.ToHexString(id), StringComparison.OrdinalIgnoreCase));
-        NcaEntry baseProg = of(EntryOf(app, LibHac.Ncm.ContentType.Program, entries)?.NcaId);
-        if (baseProg == null)   // the application's content meta has no program entry (not seen): the lowest title ID's program NCA, as Pick picks
-            foreach (var e in entries) if (e.Nca.Header.ContentType == NcaContentType.Program && (baseProg == null || e.Nca.Header.TitleId < baseProg.Nca.Header.TitleId)) baseProg = e;
-        if (baseProg == null) throw new Exception("no Program NCA in the merged dump");
-        NcaEntry updProg = patch == null ? null : of(EntryOf(patch, LibHac.Ncm.ContentType.Program, entries)?.NcaId);
+        NcaEntry updProg = patch == null ? null : of(EntryOf(patch, LibHac.Ncm.ContentType.Program, entries, progArg)?.NcaId);
         if (patch != null && updProg == null) throw new Exception($"the update's content meta ({patch.TitleId:x16} v{patch.TitleVersion.Version}) lists a program NCA that is not in {Path.GetFileName(path)}");
-        NcaEntry ctrl = of(EntryOf(patch ?? app, LibHac.Ncm.ContentType.Control, entries)?.NcaId);
+        NcaEntry baseProg;
+        if (progArg is ulong pid) {
+            baseProg = of(EntryOf(app, LibHac.Ncm.ContentType.Program, entries, pid)?.NcaId);
+            if (baseProg == null) baseProg = updProg;   // a program the update adds (MGS2's program 1): its sections are self-contained, as on the ordinary path
+            if (baseProg == null) throw new Exception($"no Program NCA of {pid:x16} in the merged dump");
+        } else {
+            baseProg = of(EntryOf(app, LibHac.Ncm.ContentType.Program, entries)?.NcaId);
+            if (baseProg == null)   // the application's content meta has no program entry (not seen): the lowest title ID's program NCA, as Pick picks
+                foreach (var e in entries) if (e.Nca.Header.ContentType == NcaContentType.Program && (baseProg == null || e.Nca.Header.TitleId < baseProg.Nca.Header.TitleId)) baseProg = e;
+            if (baseProg == null) throw new Exception("no Program NCA in the merged dump");
+        }
+        NcaEntry ctrl = of(EntryOf(patch ?? app, LibHac.Ncm.ContentType.Control, entries, progArg)?.NcaId);
         return ExtractTitles(baseProg.Nca, updProg?.Nca, ctrl?.Nca, outDir, cmpDir, manifest);
     }
 

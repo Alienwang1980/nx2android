@@ -1219,6 +1219,34 @@ if os.environ.get('DM_SPIN_LIST'):
     for T, bes, n in spin_sites: print(f'{NAME} spin wait {T:#x} ({n} instructions), back-edges ' + ' '.join(f'{b:#x}' for b in bes))
 
 for v, to in relay_writes: struct.pack_into('<I', IMG, v, nso_asm.B(v, to))
+
+def apply_ips(img, path):
+    """Apply an Atmosphere exefs patch (<build ID>.ips) to the module image. Its offsets count from the module
+    buffer's 0x100-byte header (Atmosphere patches the loaded module, header included), so subtract 0x100."""
+    data = open(path, 'rb').read()
+    if data[:5] != b'PATCH': raise ValueError(f'{path}: not a classic IPS file (no PATCH magic)')
+    base = os.path.basename(path)
+    if BUILD_ID not in base: raise ValueError(f'{path}: the file name does not name this module build ({BUILD_ID})')
+    i, n, total = 5, 0, 0
+    while i < len(data) - 3:
+        if data[i:i + 3] == b'EOF': break
+        off = int.from_bytes(data[i:i + 3], 'big'); i += 3
+        size = int.from_bytes(data[i:i + 2], 'big'); i += 2
+        if size == 0:
+            run = int.from_bytes(data[i:i + 2], 'big'); i += 2
+            payload = data[i:i + 1] * run; i += 1
+        else:
+            payload = data[i:i + size]; i += size
+        at = off - 0x100   # the module buffer's header
+        if at < 0 or at + len(payload) > len(img): raise ValueError(f'{path}: record at {off:#x} ({len(payload)} bytes) is outside the {len(img):#x}-byte image')
+        img[at:at + len(payload)] = payload
+        n += 1; total += len(payload)
+    print(f'{NAME}: applied {path}: {n} records, {total} bytes (build {BUILD_ID})', flush=True)
+
+if NAME == 'main':
+    for ips in filter(None, os.environ.get('DM_IPS_PATCH', '').split(os.pathsep)):
+        apply_ips(IMG, ips)
+
 os.makedirs(outdir, exist_ok=True)
 P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')
 if FAR:   # patch area before the base: file = text + ro + data (padded to 16K) + patch area
