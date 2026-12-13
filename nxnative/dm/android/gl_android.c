@@ -326,8 +326,11 @@ GLW(glStringMarkerGREMEDY, void, GLsizei n, const void *s) { (void)n; (void)s; }
 
 // ---------- EGL ----------
 // Android's EGL objects are handed to the game as they are; the window surface is a pbuffer, and the frames reach the screen through Vulkan (below)
-typedef struct { AHardwareBuffer *ahb; void *img; GLuint tex, fbo; vkimg_t *vk; uint64_t ticket; } slot_t;
+// tex and fbo belong to the EGL context that made them: keep it, and slot_gl_make re-creates them when the game moves to another context (Balatro swaps two frames on a context, destroys it, and goes on with a new one)
+typedef struct { AHardwareBuffer *ahb; void *img; GLuint tex, fbo; EGLContext ctx; vkimg_t *vk; uint64_t ticket; } slot_t;
 static struct { EGLDisplay dpy; EGLConfig cfg; EGLSurface surf; EGLContext ctx; int w, h, interval; slot_t slot[3]; int cur; uint64_t frames; } G = {.interval = 1};
+// DM_GL_TRACE=1 (env.txt): the EGL surfaces, contexts and every swap, to place frames that alternate between two pictures (a game with more than one window surface)
+static int gl_trace(void) { static int t = -1; if (t < 0) { const char *e = getenv("DM_GL_TRACE"); t = e && *e != '0'; } return t; }
 #define EGLB(name, ret, ...)                                                                                                        \
     static ret h_##name(__VA_ARGS__) __attribute__((used));                                                                        \
     extern const char h_##name##_bs[];                                                                                              \
@@ -387,18 +390,19 @@ EGLB(eglCreateWindowSurface, EGLSurface, EGLDisplay d, EGLConfig c, void *win, c
     int w, h; dm_vi_layer_size(&w, &h); if (w <= 0 || h <= 0) { w = 1920; h = 1080; }
     EGLSurface s = pbuffer(w, h); if (!s) die("[gl] the device's EGL makes no %dx%d pbuffer", w, h);
     G.surf = s; G.w = w; G.h = h;
-    GLOG("window surface: a %dx%d pbuffer, shown through Vulkan", w, h);
+    GLOG("window surface: a %dx%d pbuffer %p, shown through Vulkan", w, h, (void *)s);
     return s;
 }
 EGLB(eglCreatePbufferSurface, EGLSurface, EGLDisplay d, EGLConfig c, const EGLint *attr) {
     (void)d; (void)c; int w = 1, h = 1; for (int i = 0; attr && attr[i] != EGL_NONE && i < 32; i += 2) { if (attr[i] == 0x3057) w = attr[i + 1]; else if (attr[i] == 0x3056) h = attr[i + 1]; }
     egl_init(); return pbuffer(w, h);
 }
-EGLB(eglDestroySurface, EGLBoolean, EGLDisplay d, EGLSurface s) { (void)d; REAL(EGLBoolean, eglDestroySurface, EGLDisplay, EGLSurface); if (s == G.surf) G.surf = NULL; return r_eglDestroySurface(G.dpy, s); }
+EGLB(eglDestroySurface, EGLBoolean, EGLDisplay d, EGLSurface s) { (void)d; REAL(EGLBoolean, eglDestroySurface, EGLDisplay, EGLSurface); if (s == G.surf) G.surf = NULL; if (gl_trace()) GLOG("surface %p destroyed", (void *)s); return r_eglDestroySurface(G.dpy, s); }
 EGLB(eglQuerySurface, EGLBoolean, EGLDisplay d, EGLSurface s, EGLint attr, EGLint *v) { (void)d; REAL(EGLBoolean, eglQuerySurface, EGLDisplay, EGLSurface, EGLint, EGLint *); return r_eglQuerySurface(G.dpy, s, attr, v); }
 EGLB(eglMakeCurrent, EGLBoolean, EGLDisplay d, EGLSurface dr, EGLSurface rd, EGLContext c) {
     (void)d; REAL(EGLBoolean, eglMakeCurrent, EGLDisplay, EGLSurface, EGLSurface, EGLContext); egl_init();
     EGLBoolean ok = r_eglMakeCurrent(G.dpy, dr, rd, c);
+    if (gl_trace()) { static int n; if (n++ < 2000) GLOG("makeCurrent tid %p ctx %p draw %p read %p -> %d", (void *)pthread_self(), (void *)c, (void *)dr, (void *)rd, ok); }
     if (!ok) { REAL(EGLint, eglGetError, void); RED1("eglMakeCurrent failed: %#x", r_eglGetError()); }
     return ok;
 }
@@ -417,23 +421,32 @@ void dm_guest_frame_tick(void);
 static void slot_drop(slot_t *s) {   // what a slot_make that failed had made: eglSwapBuffers tries the slot again every frame, and each try allocated a frame buffer (8 MB at 1920x1080), an EGL image, a texture and a framebuffer more
     REAL(EGLBoolean, eglDestroyImageKHR, EGLDisplay, EGLImageKHR); REAL(void, glDeleteTextures, GLsizei, const GLuint *); REAL(void, glDeleteFramebuffers, GLsizei, const GLuint *);
     if (s->fbo) r_glDeleteFramebuffers(1, &s->fbo); if (s->tex) r_glDeleteTextures(1, &s->tex); if (s->img) r_eglDestroyImageKHR(G.dpy, s->img); if (s->ahb) AHardwareBuffer_release(s->ahb);
-    s->fbo = s->tex = 0; s->img = NULL; s->ahb = NULL;
+    s->fbo = s->tex = 0; s->img = NULL; s->ahb = NULL; s->ctx = NULL;
+}
+// A texture and a framebuffer in the current EGL context, both targeting the slot's EGLImage. The image and the AHardwareBuffer behind it are context-independent
+// (created with EGL_NO_CONTEXT), so a slot that outlives its context keeps its memory and only needs these two objects again: without that, its blit fails
+// (GL_INVALID_FRAMEBUFFER_OPERATION) or lands elsewhere, and the slot keeps showing the picture it had when the context changed
+// (Balatro: 1 live slot of 3, the screen alternating between the game and a frozen loading screen)
+static void slot_gl_make(slot_t *s) {
+    REAL(void, glEGLImageTargetTexture2DOES, GLenum, void *); REAL(void, glGenTextures, GLsizei, GLuint *); REAL(void, glBindTexture, GLenum, GLuint);
+    REAL(void, glGenFramebuffers, GLsizei, GLuint *); REAL(void, glBindFramebuffer, GLenum, GLuint); REAL(void, glFramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint);
+    REAL(void, glGetIntegerv, GLenum, GLint *); REAL(EGLContext, eglGetCurrentContext, void);
+    GLint tex0 = 0, fb0 = 0; r_glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0); r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb0);
+    r_glGenTextures(1, &s->tex); r_glBindTexture(GL_TEXTURE_2D, s->tex); r_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, s->img);
+    r_glGenFramebuffers(1, &s->fbo); r_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo); r_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
+    r_glBindTexture(GL_TEXTURE_2D, (GLuint)tex0); r_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb0);
+    s->ctx = r_eglGetCurrentContext();   // the objects left in a dead context go with it; one in a live one leaks three per context switch, which is nothing
+    if (gl_trace()) GLOG("slot %p GL objects made in ctx %p", (void *)s, (void *)s->ctx);
 }
 static int slot_make(slot_t *s) {
     REAL(void *, eglGetNativeClientBufferANDROID, const AHardwareBuffer *); REAL(EGLImageKHR, eglCreateImageKHR, EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *);
-    REAL(void, glEGLImageTargetTexture2DOES, GLenum, void *); REAL(void, glGenTextures, GLsizei, GLuint *); REAL(void, glBindTexture, GLenum, GLuint);
-    REAL(void, glGenFramebuffers, GLsizei, GLuint *); REAL(void, glBindFramebuffer, GLenum, GLuint); REAL(void, glFramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint);
-    REAL(void, glGetIntegerv, GLenum, GLint *);
     AHardwareBuffer_Desc dd = {(uint32_t)G.w, (uint32_t)G.h, 1, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
                                AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 0, 0, 0};
     if (AHardwareBuffer_allocate(&dd, &s->ahb)) { RED1("AHardwareBuffer_allocate %dx%d failed", G.w, G.h); s->ahb = NULL; return 0; }
     const EGLint ia[] = {0x30D2, EGL_TRUE, EGL_NONE};   // IMAGE_PRESERVED
     s->img = r_eglCreateImageKHR(G.dpy, NULL, 0x3140, r_eglGetNativeClientBufferANDROID(s->ahb), ia);   // EGL_NATIVE_BUFFER_ANDROID
     if (!s->img) { RED1("eglCreateImageKHR for the frame buffer failed"); slot_drop(s); return 0; }
-    GLint tex0 = 0, fb0 = 0; r_glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0); r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb0);
-    r_glGenTextures(1, &s->tex); r_glBindTexture(GL_TEXTURE_2D, s->tex); r_glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, s->img);
-    r_glGenFramebuffers(1, &s->fbo); r_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo); r_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
-    r_glBindTexture(GL_TEXTURE_2D, (GLuint)tex0); r_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb0);
+    slot_gl_make(s);
     s->vk = vk_image_from_ahb(s->ahb, (uint32_t)G.w, (uint32_t)G.h);
     if (!s->vk) slot_drop(s);
     return s->vk != NULL;
@@ -442,9 +455,12 @@ EGLB(eglSwapBuffers, EGLBoolean, EGLDisplay d, EGLSurface surf) {
     (void)d; (void)surf;
     REAL(void, glGetIntegerv, GLenum, GLint *); REAL(void, glBindFramebuffer, GLenum, GLuint); REAL(GLboolean, glIsEnabled, GLenum); REAL(void, glDisable, GLenum); REAL(void, glEnable, GLenum);
     REAL(void, glBlitFramebuffer, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum); REAL(void, glFinish, void);
+    if (gl_trace()) { static int n; if (n++ < 2000) GLOG("swap #%d tid %p ctx %p draw %p arg %p slot %d", n, (void *)pthread_self(), (void *)h_eglGetCurrentContext(), (void *)h_eglGetCurrentSurface(0x3059), (void *)surf, G.cur); }
     slot_t *s = &G.slot[G.cur];
     if (s->ticket) mtl_present_wait(s->ticket);   // its last present has been blitted to the screen: drawing into it again is safe
     if (!s->vk && !slot_make(s)) { dm_guest_frame_tick(); return EGL_TRUE; }
+    EGLContext cc = h_eglGetCurrentContext();
+    if (cc && s->ctx != cc) slot_gl_make(s);   // the game has moved to another context: this slot's texture and framebuffer are of the old one, and the blit below would fail or land in the wrong place
     GLint rf = 0, df = 0; r_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rf); r_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &df);
     GLboolean sc = r_glIsEnabled(GL_SCISSOR_TEST), rd = r_glIsEnabled(GL_RASTERIZER_DISCARD);
     if (sc) r_glDisable(GL_SCISSOR_TEST); if (rd) r_glDisable(GL_RASTERIZER_DISCARD);
@@ -452,6 +468,9 @@ EGLB(eglSwapBuffers, EGLBoolean, EGLDisplay d, EGLSurface surf) {
     r_glBlitFramebuffer(0, 0, G.w, G.h, 0, G.h, G.w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);   // GL's rows are bottom-up, the window image's top-down
     r_glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)rf); r_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)df);
     if (sc) r_glEnable(GL_SCISSOR_TEST); if (rd) r_glEnable(GL_RASTERIZER_DISCARD);
+    if (gl_trace()) { REAL(GLenum, glGetError, void); static int errs; GLenum e;   // a slot made under an EGL context the game has since destroyed: its blit fails and the buffer keeps its last picture
+        if (errs < 12 && (e = r_glGetError()) != 0) { errs++; GLOG("[RED] swap slot %d ctx %p: GL error %#x after the blit", G.cur, (void *)h_eglGetCurrentContext(), e); }
+        while (r_glGetError()) {} }
     r_glFinish();   // the GL work is done before Vulkan reads the buffer
     int vs = G.interval < 1 ? 1 : G.interval > 4 ? 4 : G.interval;
     s->ticket = vk_present_vkimg(s->vk, vs / 60.0);
