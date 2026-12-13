@@ -136,6 +136,13 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
     return orig(name);
 }
 
+// The module that defines an SDK symbol: the one named sdk / nnSdk, or, when the game keeps the SDK in a subsdk (Tomb Raider 1.0.1, SDK 19.3.11: subsdk1 exports it), the loaded module that exports the name
+static module_t *sdk_module(const char *sym) {
+    module_t *ms = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk") || !strcmp(g_mod[i].name, "nnSdk")) ms = &g_mod[i];   // MudRunner - American Wilds Edition names it nnSdk
+    if (!ms) for (int i = 0; i < g_nmod; i++) if (module_sym(&g_mod[i], sym)) { ms = &g_mod[i]; LOG("sdk: %s exported by %s, not by a module named sdk", sym, ms->name); break; }
+    return ms;
+}
+
 // ---------- nn::mem::StandardAllocator::Allocate(size): Vanillaware's large blocks aligned to 64 KB (profile key alloc_big_align) ----------
 // 13 Sentinels 1.10's own malloc (main 4b632573…, main+0x310550) is StandardAllocator::Allocate(size). It gets the storage of a GPU memory pool from malloc rounded only to 4 KB (main+0x3073b8),
 //   then cuts three ring heaps out of the pool at 64 KB alignment relative to the GPU address (main+0x30c118), and the pool size is exactly their sum (main+0x307adc). On the Switch a pool's GPU address is aligned to a big page;
@@ -148,7 +155,7 @@ static void *(*g_sa_alloc)(void *, size_t), *(*g_sa_alloc_al)(void *, size_t, si
 static int g_sa_big_align;
 static pthread_once_t g_sa_once = PTHREAD_ONCE_INIT;
 static void sa_init(void) {
-    module_t *ms = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk") || !strcmp(g_mod[i].name, "nnSdk")) ms = &g_mod[i];   // MudRunner - American Wilds Edition names it nnSdk
+    module_t *ms = sdk_module("_ZN2nn3mem17StandardAllocator8AllocateEm");
     g_sa_alloc = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator8AllocateEm") : NULL;
     g_sa_alloc_al = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator8AllocateEmm") : NULL;
     if (!g_sa_alloc || !g_sa_alloc_al) die("StandardAllocator::Allocate not found in the SDK");
@@ -169,7 +176,7 @@ static pthread_once_t g_ar_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint64_t a, n; } *g_ar; static int g_nar, g_car; static uint64_t g_ar_bytes, g_ar_top;
 static void ar_init(void) {
-    module_t *ms = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk") || !strcmp(g_mod[i].name, "nnSdk")) ms = &g_mod[i];   // MudRunner - American Wilds Edition names it nnSdk
+    module_t *ms = sdk_module("_ZN2nn2os21AllocateAddressRegionEPmm");
     g_ar_alloc = ms ? module_sym(ms, "_ZN2nn2os21AllocateAddressRegionEPmm") : NULL;
     g_ar_free = ms ? module_sym(ms, "_ZN2nn2os17FreeAddressRegionEm") : NULL;
     if (!g_ar_alloc || !g_ar_free) die("nn::os::AllocateAddressRegion / FreeAddressRegion not found in the SDK");
@@ -205,7 +212,7 @@ HLE_FORCE("_ZN2nn2os21AllocateAddressRegionEPmm", "passed straight to the SDK; t
 static void (*g_sa_init)(void *, void *, size_t), (*g_sa_init_b)(void *, void *, size_t, bool);
 static pthread_once_t g_sa_init_once = PTHREAD_ONCE_INIT;
 static void sa_init_find(void) {
-    module_t *ms = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk") || !strcmp(g_mod[i].name, "nnSdk")) ms = &g_mod[i];   // MudRunner - American Wilds Edition names it nnSdk
+    module_t *ms = sdk_module("_ZN2nn3mem17StandardAllocator10InitializeEPvm");
     g_sa_init = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator10InitializeEPvm") : NULL;
     g_sa_init_b = ms ? module_sym(ms, "_ZN2nn3mem17StandardAllocator10InitializeEPvmb") : NULL;
 }
