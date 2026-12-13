@@ -9,7 +9,7 @@
 //   3. Takes over AudioRendererImpl::ExecuteAudioRendererRendering (reached through the PLT): generates commands and runs CommandListProcessor like the original,
 //      then finds the DeviceSink command in the command list (a no-op for the CPU processor) and clamps its input mix buffers (int32 holding 16-bit range) to int16 stereo for AudioOut (hle_audio.c).
 // Command list format (SDK 16): header +0x04 command count, +0x08 mix buffer address, +0x10 buffer count, +0x14 samples per frame, +0x18 sample rate, commands from +0x20;
-//   each command +0x00 magic 0xcafebabe, +0x04 enabled, +0x05 command ID (DeviceSink = 0x13), +0x06 size; DeviceSink +0x128 upsampler buffer, +0x130 input count, +0x134 input indices (s16).
+//   each command +0x00 magic 0xcafebabe, +0x04 enabled, +0x05 command ID (DeviceSink = 0x13; SDK 7.3.0's is 0x10), +0x06 size; DeviceSink +0x128 upsampler buffer, +0x130 input count, +0x134 input indices (s16).
 #include "hle.h"
 #include <math.h>
 #include <stdatomic.h>
@@ -85,6 +85,7 @@ HLE_FORCE("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererPar
 }
 // ---------- rendering and output ----------
 static void *g_handle[2];                    // AudioRendererHandle (renderer object, client state)
+static uint32_t g_mixbufs;                   // mixBufferCount from the renderer parameter: the DeviceSink input indices name one of these mix buffers
 static _Atomic int g_open;
 static void *g_render_tt;                    // the render thread (ThreadType from dm_guest_thread_spawn): Close joins it before the SDK tears the renderer down
 // A renderer the game opened as CPU rendering + manual execution itself (MGS Peace Walker: every parameter read as 1/1 at open) is driven by the game's own thread: the game calls
@@ -111,13 +112,27 @@ typedef struct { void *ptr; uint64_t cap, size; } gbuf;       // same as the fro
 static int g_ev_layout;   // the event's state byte read 1 or 2 when the renderer opened: this SDK keeps the state there (otherwise the check stays off)
 // Not on SDK 10 and older (DM_SDK_OLD): OCTOPATH TRAVELER (SDK 3.5.1) passes the event at open too, but at the first render its state read 0, the host's event went over the slot, and
 // the next read faulted on what the game had put there (SIGSEGV here, before the title, on every driver). FM24 Touch, which needs the check, is on SDK 16
-static void ev_check(void) {
+// Which layout the stub uses is not the SDK version: Creature in the Well (SDK-layout 16 here) gets the event itself in the handle's second word (OpenAudioRenderer's argument was stored
+// there: handle[1] == ev, its first word pointing back at it), and SDK 7's stub hands x1 straight to SignalSystemEvent, so the slot replacement over the game's event does not reach it
+// and the dead event aborts the first render (state read 12). When handle[1] is the event, the host keeps the game's memory untouched and gives exec a live host event instead
+static int g_ev_direct;   // handle[1] is the event itself (not a slot holding its pointer): ExecuteAudioRendererRendering's x1 is the event
+static uint64_t g_own[32];
+static void *host_event(uint8_t st) {   // an event the host creates with the game's own SDK (the game's is no longer one)
+    static int made;
+    if (!made) { Result (*cse)(void *, int, int) = gsym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"); Result rc = cse ? cse(g_own, 1, 0) : RES_FAIL; made = 1;
+                 LOG("audren: the renderer's event is no longer an event (state %d): the SDK signals one of the host's instead (%#x, own %p state %d)", st, rc, (void *)g_own, ((const uint8_t *)g_own)[0x28]); }
+    return g_own;
+}
+static void ev_check(void) {   // slot layout: the handle's second word points at the slot holding the event pointer, and the stub loads it from there
     void **slot = (void **)g_handle[1]; if (!g_ev_layout || !slot || !*slot) return;
     uint8_t st = ((const uint8_t *)*slot)[0x28]; if (st == 1 || st == 2) return;
-    static uint64_t own[32]; static int made;
-    if (!made) { Result (*cse)(void *, int, int) = gsym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"); Result rc = cse ? cse(own, 1, 0) : RES_FAIL; made = 1;
-                 LOG("audren: the renderer's event %p is no longer an event (state %d): the SDK signals one of the host's instead (%#x)", *slot, st, rc); }
-    *slot = own;
+    *slot = host_event(st);
+}
+static void *ev_arg(void) {   // direct layout: ExecuteAudioRendererRendering takes x1 as the event; the game's is not trusted: it read 12 by the first render (and 1 or 2 again later), and a state read just before the render can change under the render (the signal then aborted), so the host always signals its own event here and touches none of the game's memory
+    if (!g_handle[1]) return NULL;
+    uint8_t st = ((const uint8_t *)g_handle[1])[0x28];
+    if (st == 1 || st == 2) { static int n; if (n++ < 4) LOG("audren: the game's event state reads %d at render time; the host signals its own event regardless", st); }
+    return host_event(st);
 }
 static void render_main(void *arg) {
     (void)arg;
@@ -146,7 +161,11 @@ static void render_main(void *arg) {
             got = g_cq_n[h % CQ]; if (got) memcpy(b->ptr, g_cq[h % CQ], (size_t)got * 4);   // (copied before the slot is handed back)
             atomic_store(&g_cq_head, h + 1); popped = 1;
         } else {   // SDK: generate commands → CPU processing (output taken in the host takeover) → signal the game's renderer event
-            ev_check(); g_frame_n = 0; exec(g_handle[0], g_handle[1]); got = g_frame_n; if (got) memcpy(b->ptr, g_frame, (size_t)got * 4);
+            void *ea;
+            if (g_ev_direct) ea = ev_arg();
+            else { ev_check(); ea = g_handle[1]; }
+            { static int fr; if (fr < 4) LOG("audren: render #%d x1 %p (own %d) state %d", ++fr, ea, ea == (void *)g_own, ea ? ((const uint8_t *)ea)[0x28] : -1); }
+            g_frame_n = 0; exec(g_handle[0], ea); got = g_frame_n; if (got) memcpy(b->ptr, g_frame, (size_t)got * 4);
         }
         pthread_mutex_unlock(&g_order_mu);
         if (popped) cq_popped();
@@ -178,6 +197,7 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     if (!orig) orig = gsym("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm");
     if (t_in_open) return orig(handle, param, work, sz);
     uint8_t p[P_SIZE]; cpu_manual(p, param);
+    g_mixbufs = *(const uint32_t *)(p + 0x08);   // mixBufferCount: the DeviceSink input indices name one of these mix buffers
     int game_driven = *(const int32_t *)(param + P_DEVICE) == 1 && *(const int32_t *)(param + P_MODE) == 1;
     LOG("audren: OpenAudioRenderer%s rate %d samples per frame %d mix buffers %d submixes %d voices %d sinks %d effects %d splitters %d (original device %d mode %d → CPU / manual) work buffer %p+%#zx",
         ev ? "" : " (no event)", *(int32_t *)param, *(int32_t *)(param + 4), *(int32_t *)(param + 8), *(int32_t *)(param + 0xc), *(int32_t *)(param + 0x10), *(int32_t *)(param + 0x14),
@@ -202,7 +222,10 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     if (owned) objmap_put(handle[0], owned);   // Close releases it only after the render thread and the SDK have finished with it
     if (atomic_load(&g_open)) { LOG("[RED] audren: a second renderer (the host drives only one)"); return r; }
     g_handle[0] = handle[0]; g_handle[1] = handle[1];
-    { void **slot = (void **)handle[1]; uint8_t st = slot && *slot ? ((const uint8_t *)*slot)[0x28] : 0; g_ev_layout = (st == 1 || st == 2) && ev && *slot == ev && !DM_SDK_OLD(dm_sdk_major()); }
+    g_ev_direct = ev && handle[1] == ev;
+    LOG("audren: event %p, handle's second word %p (direct %d), event state %d", ev, handle[1], g_ev_direct, ev ? ((const uint8_t *)ev)[0x28] : -1);
+    { void **slot = (void **)handle[1]; uint8_t st = slot && *slot ? ((const uint8_t *)*slot)[0x28] : 0;
+      g_ev_layout = (st == 1 || st == 2) && ev && *slot == ev && !DM_SDK_OLD(dm_sdk_major()); }
     atomic_store(&g_game_driven, game_driven);
     atomic_store(&g_open, 1);
     if (game_driven) { LOG("audren: the game opened the renderer in CPU / manual mode itself: its own thread renders the frames and reads the mix from its circular buffer sink, the host adds no render thread and no catch-up frames"); return r; }
@@ -227,9 +250,11 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
 }
 
 // DeviceSink input mix buffers → int16 stereo. The command ID is 0x13 in SDK 16; SDK 20 inserted a command before it, making it 0x14 (written at sdk+0x233f44); SDK 8 (Link's Awakening)
-//   has four fewer commands before it, making it 0x10. The layout is the same in all three: 0x148 bytes, +0x20 device name ("MainAudioOut"), +0x128 upsample buffer, +0x130 input count,
-//   +0x134 input indices. render_once sets the ID by layout; when the first full command list has no command with that ID, its one 0x148-byte command with 1 to 6 inputs is the sink
-//   (without this, Link's Awakening rendered every frame and played silence: the music and sound effects never reached the output, only the movies' own AudioOut did)
+//   has four fewer commands before it, making it 0x10; SDK 7.3.0 (Creature in the Well, CommandBuffer::GenerateDeviceSinkCommand at sdk+0x9f950) also writes 0x10. The layout is the same
+//   in all of them: 0x148 bytes, +0x20 device name ("MainAudioOut"), +0x128 upsample buffer, +0x130 input count, +0x134 input indices. render_once sets the ID by layout; the first full
+//   command list hands it to the one command of 0x148 bytes (SDK 7–20), since a different command may share the default ID and its fields there are garbage (a 0x13 command in Creature's
+//   list: reading its +0x130 as an input count crashed the downmix reading a mix buffer past the work buffer); without this, Link's Awakening rendered every frame and played silence
+//   (the music and sound effects never reached the output, only the movies' own AudioOut did)
 // SDK 6 (Fire Emblem: Three Houses, CommandListProcessor::Process at sdk+0xaaa00) lays out the command header differently: +0x04 size (s16), +0x06 command ID (s16), +0x10 enabled (u8),
 //   where SDK 8–20 have +0x04 enabled (u8), +0x05 ID (u8), +0x06 size (s16); DeviceSink is ID 16 there (its case in Process is a no-op). Walked with the newer header, the first command's ID
 //   was taken as its size, the second "command" had no magic and the game was silent. The first full command list decides the layout: the one whose walk finds the magic on every command
@@ -295,19 +320,22 @@ static int capture(const uint8_t *cl, size_t len, int16_t *dst) {
     }
     if (!hist_logged && ncmd > 4) {   // first full command list: command ID histogram and the sink ID check
         hist_logged = 1;
-        int hist[64] = {0}, cand = -1, ncand = 0, cand4 = -1, ncand4 = 0, sink_sz = 0x148 + sink_body(); const uint8_t *q = cl + 0x20; char line[512]; size_t o = 0;
+        int hist[64] = {0}, cand = -1, ncand = 0, cand_in = -1, cand4 = -1, ncand4 = 0, sink_sz = 0x148 + sink_body(); const uint8_t *q = cl + 0x20; char line[512]; size_t o = 0;
         for (uint32_t i = 0; i < ncmd && cmd_ok(q, cend); i++) {
             int sz = cmd_size(q); hist[cmd_id(q) & 63]++;
-            if (sz == sink_sz && *(const uint32_t *)(q + 0x130 + sink_body()) - 1 < 6) { cand = cmd_id(q); ncand++; }
+            // The DeviceSink is the one command of its size (SDK 7–20): its ID moves with the commands before it, and its input count is 0 on a first frame with nothing connected, so the
+            // size decides and the input count only breaks a tie between several
+            if (sz == sink_sz) { if (cand < 0) cand = cmd_id(q); if (*(const uint32_t *)(q + 0x130 + sink_body()) - 1 < 6) cand_in = cmd_id(q); ncand++; }
             if (g_hdr6 && sz == 0x130 && *(const uint32_t *)(q + 0x120) - 1 < 6) { cand4 = cmd_id(q); ncand4++; }
             q += sz;
         }
         for (int k = 0; k < 64; k++) if (hist[k]) o += snprintf(line + o, sizeof line - o, " %d×%d", k, hist[k]);
         LOG("audren: first-frame commands %u, by command ID: %s", ncmd, line);
-        if (!hist[g_sink_id & 63] && ncand == 1) { LOG("audren: no command with ID %#x in the command list; the only 0x148-byte command is ID %#x, taking it as DeviceSink", g_sink_id, cand); g_sink_id = cand; }
-        else if (!hist[g_sink_id & 63] && !ncand && ncand4 == 1) { LOG("audren: no command with ID %#x in the command list; the only 0x130-byte command is ID %#x, taking it as the SDK 4 DeviceSink", g_sink_id, cand4); g_sink_id = cand4; g_sink4 = 1; }
-        else if (!hist[g_sink_id & 63] && atomic_load(&g_game_driven)) LOG("audren: no DeviceSink (ID %#x) in the command list: the game's mix goes to a circular buffer sink it reads and plays itself", g_sink_id);
-        else if (!hist[g_sink_id & 63]) LOG("[RED] audren: no DeviceSink (ID %#x) in the command list, %d commands of %#x bytes: the game will have no sound", g_sink_id, ncand, sink_sz);
+        if (ncand == 1) { if (cand != g_sink_id) LOG("audren: the one %#x-byte command is ID %#x, the DeviceSink (not the default %#x)", sink_sz, cand, g_sink_id); g_sink_id = cand; }
+        else if (ncand > 1 && cand_in >= 0) { if (cand_in != g_sink_id) LOG("audren: %d commands of %#x bytes; the one with 1 to 6 inputs is ID %#x, the DeviceSink (not the default %#x)", ncand, sink_sz, cand_in, g_sink_id); g_sink_id = cand_in; }
+        else if (!ncand && ncand4 == 1) { LOG("audren: no %#x-byte command; the only 0x130-byte command is ID %#x, taking it as the SDK 4 DeviceSink", sink_sz, cand4); g_sink_id = cand4; g_sink4 = 1; }
+        else if (!ncand && !ncand4 && atomic_load(&g_game_driven)) LOG("audren: no DeviceSink (ID %#x) in the command list: the game's mix goes to a circular buffer sink it reads and plays itself", g_sink_id);
+        else if (!ncand && !ncand4) LOG("[RED] audren: no DeviceSink (ID %#x) in the command list, %d commands: the game will have no sound", g_sink_id, ncmd);
     }
     const uint8_t *c = cl + 0x20;
     for (uint32_t i = 0; i < ncmd; i++) {
@@ -315,16 +343,28 @@ static int capture(const uint8_t *cl, size_t len, int16_t *dst) {
         if (!cmd_ok(c, cend)) { if (!logged++) LOG("[RED] audren: command %u in the command list is malformed (first word %#x size %d)", i, *(const uint32_t *)c, size); return 0; }
         if (cmd_id(c) == g_sink_id && cmd_on(c)) {
             const uint8_t *b = c + sink_body();
+            // Matching the ID alone once took another command for the sink: Creature's 0x13 command, whose +0x130 is not an input count, sent the downmix past the work buffer so
+            // the host crashed. Only a command of the sink's own size is it
+            if (size != (g_sink4 ? 0x130 : 0x148 + sink_body())) {
+                static int once; if (!once++) LOG("[RED] audren: the command with the sink ID %#x is %#x bytes (the DeviceSink is %#x): not the sink, no sound", g_sink_id, size, (int)(g_sink4 ? 0x130 : 0x148 + sink_body()));
+                return 0;
+            }
             uint32_t nin = *(const uint32_t *)(b + (g_sink4 ? 0x120 : 0x130)); int16_t in[6];
             for (uint32_t j = 0; j < 6; j++) in[j] = g_sink4 ? ((const int8_t *)(b + 0x124))[j] : ((const int16_t *)(b + 0x134))[j];
             const int32_t *up = *(const int32_t *const *)(b + (g_sink4 ? 0x118 : 0x128));
-            if (!logged++) LOG("audren: DeviceSink inputs %u (%d %d …) rate %u samples per frame %u mix buffer %p upsample buffer %p%s", nin, nin ? in[0] : -1, nin > 1 ? in[1] : -1, rate, samples, (void *)mix, (void *)up,
+            if (!logged++) LOG("audren: DeviceSink inputs %u (%d %d …) rate %u samples per frame %u mix buffer %p upsample buffer %p%s", nin, nin && nin <= 6 ? in[0] : -1, nin > 1 && nin <= 6 ? in[1] : -1, rate, samples, (void *)mix, (void *)up,
                                rate == 32000 ? " (32 kHz: resampled to 48 kHz on the host)" : "");
-            if (!nin || samples > (rate == 48000 ? FRAME_MAX : FRAME_MAX * 2 / 3 - 1)) return 0;
+            if (!nin || nin > 6 || samples > (rate == 48000 ? FRAME_MAX : FRAME_MAX * 2 / 3 - 1)) return 0;
             if (rate != 48000 && rate != 32000) { static int once; if (!once++) LOG("[RED] audren: renderer sample rate %u (the SDK takes 32000 or 48000): no sound", rate); return 0; }
             // Input buffers: the mix buffers the DeviceSink inputs name, at the renderer's rate (with CPU rendering the SDK makes no upsampler, below)
             const int32_t *ch[6]; uint32_t k = nin > 6 ? 6 : nin;
-            for (uint32_t j = 0; j < k; j++) ch[j] = mix + (size_t)in[j] * samples;
+            for (uint32_t j = 0; j < k; j++) {
+                if (in[j] < 0 || (g_mixbufs && (uint32_t)in[j] >= g_mixbufs)) {   // never read outside the renderer's mix buffers (a misread count or index)
+                    static int once; if (!once++) LOG("[RED] audren: DeviceSink input %u names mix buffer %d of %u: the command list is misread, no sound", j, in[j], g_mixbufs);
+                    return 0;
+                }
+                ch[j] = mix + (size_t)in[j] * samples;
+            }
             // Channel order front-left front-right center LFE back-left back-right; 6 → 2 with the system default downmix coefficients (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
             enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
             static int32_t st[FRAME_MAX * 2];   // the stereo downmix before clamping (capture runs under g_render_mu)
