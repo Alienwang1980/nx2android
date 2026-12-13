@@ -224,7 +224,11 @@ def build_sources(exefs, romfs, modules):
     glslc_mods = [m for m in modules if m != 'main' and glsl_src and 'glslcCompile' in imports and (exefs / m).exists()
                   and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso(exefs / m)[0]))]
     glslc_mod = [m for m in modules if m != 'main' and (exefs / m).exists()
-                 and any(s.startswith('glslc') and defined for s, defined, _ in nso_syms.dynsyms(nso(exefs / m)[0]))]
+                 and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso(exefs / m)[0]))]
+    # only the compiler entry (glslcCompile) marks an NVN-with-GLSLC game: the SDK's sdk module defines
+    # glslc_Alloc/glslc_Free allocator helpers for every title, which wrongly sent Balatro (its profile: "no
+    # NVN shaders", subsdk0/1 never loaded, the GL layer answers its EGL imports) down the NVN path
+
     spirv = 0
     if any(re.match(r'vk[A-Z]', s) for s in imports):   # only a Vulkan game's RomFS is read
         spirv = sum(1 for _, _, head in romfs_files(romfs) if head.startswith(bytes.fromhex('03022307')))
