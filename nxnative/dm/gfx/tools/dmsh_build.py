@@ -901,9 +901,23 @@ for key in keys:
     else: jobs[key], c1s[key] = job_for(key, name, rec, w)
 misses = [key for key in keys if key not in cache_hits]
 chunks = [misses[i::NJ] for i in range(NJ)]
-def xl(ch):
-    jp = os.path.join(w, f'job_{abs(hash(ch[0]))}.json'); json.dump([jobs[k] for k in ch], open(jp, 'w'))
-    return subprocess.run([XLATE, jp, w], capture_output=True, text=True)
+# A shader the translator cannot finish (an unbounded loop analysis on a large input: Ori and the Blind Forest's 377419ca065fa2cb spins for hours) would stall the whole build. Each run gets a budget —
+# DM_XLATE_CHUNK_RATE seconds per shader of the chunk (default 0.5, over 5× the usual 0.08; a plain chunk keeps its results, so re-running what it wrote is cheap) — and a run that overruns is split in
+# half so only the shader at fault pays the rest: at one shader DM_XLATE_SHADER_TIMEOUT (default 300 s) marks it 'translation failed' (reported, not fatal) and the others go on
+XLATE_CHUNK_RATE = float(os.environ.get('DM_XLATE_CHUNK_RATE', '0.5'))
+XLATE_SHADER_TIMEOUT = float(os.environ.get('DM_XLATE_SHADER_TIMEOUT', '300'))
+class _XR:   # a translation run's outcome, where only .stderr is read
+    def __init__(self, stderr=''): self.stderr = stderr
+def xl(ch, depth=0):
+    jp = os.path.join(w, f'job_{abs(hash(ch[0]))}_{depth}.json'); json.dump([jobs[k] for k in ch], open(jp, 'w'))
+    budget = XLATE_SHADER_TIMEOUT if len(ch) == 1 else max(120.0, XLATE_CHUNK_RATE * len(ch))
+    try: return subprocess.run([XLATE, jp, w], capture_output=True, text=True, timeout=budget)
+    except subprocess.TimeoutExpired:
+        if len(ch) == 1: return _XR(f'[RED] {ch[0]}: translation timed out after {budget:.0f} s (DM_XLATE_SHADER_TIMEOUT)\n')
+        print(f'[YELLOW] {len(ch)} shaders: no result in {budget:.0f} s, splitting to find the one that hangs', flush=True)
+        mid = len(ch) // 2
+        with cf.ThreadPoolExecutor(2) as ex2: a, b = ex2.map(lambda c: xl(c, depth + 1), [ch[:mid], ch[mid:]])
+        return _XR((a.stderr or '') + (b.stderr or ''))
 with cf.ThreadPoolExecutor(NJ) as ex: xr = list(ex.map(xl, [c for c in chunks if c]))
 xerr = {}
 for r in xr:
