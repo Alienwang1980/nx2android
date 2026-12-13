@@ -27,7 +27,7 @@ void dm_pcmout_wait(void *k, int ms);
 
 // P_SIZE: bytes of the game's AudioRendererParameter copied before the two fields are changed. SDK 16's struct is 0x38 bytes; SDK 8's (Link's Awakening) has one more word,
 // its revision at +0x38: copying only 0x38 left the revision uninitialized and the SDK rejected it (CheckValidRevision, Result 0x499). The SDK reads only its own size of the copy
-enum { P_DEVICE = 0x2c, P_MODE = 0x30, P_SIZE = 0x40, WORK_PAGE = 0x1000, FRAME_MAX = 1024, NBUF = 4 };
+enum { P_DEVICE = 0x2c, P_MODE = 0x30, P_SIZE = 0x40, WORK_PAGE = 0x1000, FRAME_MAX = 1024, NBUF_DEFAULT = 4, NBUF_MAX = 16 };
 static void *gsym(const char *n) { void *p = guest_sym(n); if (!p) die("audren: missing SDK symbol %s", n); return p; }
 static void cpu_manual(uint8_t *dst, const uint8_t *src) { memcpy(dst, src, P_SIZE); *(int32_t *)(dst + P_DEVICE) = 1; *(int32_t *)(dst + P_MODE) = 1; }
 
@@ -139,10 +139,15 @@ static void render_main(void *arg) {
     void (*exec)(void *, void *) = gsym("_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE");
     g_render_th = pthread_self(); atomic_store(&g_render_th_up, 1);
     void *out = dm_pcmout_open(2);
-    static int16_t data[NBUF][FRAME_MAX * 2]; static gbuf bufs[NBUF]; gbuf *free_list[NBUF]; int nfree = NBUF;
-    for (int i = 0; i < NBUF; i++) { bufs[i] = (gbuf){data[i], sizeof data[i], 0}; free_list[i] = &bufs[i]; }
+    // DM_AUDREN_INFLIGHT=n: blocks kept in flight ahead of the output (5 ms each, default 4). The thread renders one block per release it is woken for, so
+    // a device that schedules it late now and then starves the callback (the `audio #0 device callbacks` underrun line): more blocks absorb that, at the
+    // cost of output latency (12 ≈ 60 ms). Smallest first: 4 is enough where the callback thread runs on time.
+    int nbuf = NBUF_DEFAULT; { const char *e = getenv("DM_AUDREN_INFLIGHT"); int v = e && *e ? atoi(e) : NBUF_DEFAULT;
+        if (v >= 1 && v <= NBUF_MAX) nbuf = v; else LOG("[RED] audren: DM_AUDREN_INFLIGHT=%s outside 1..%d, using %d", e, NBUF_MAX, NBUF_DEFAULT); }
+    static int16_t data[NBUF_MAX][FRAME_MAX * 2]; static gbuf bufs[NBUF_MAX]; gbuf *free_list[NBUF_MAX]; int nfree = nbuf;
+    for (int i = 0; i < nbuf; i++) { bufs[i] = (gbuf){data[i], sizeof data[i], 0}; free_list[i] = &bufs[i]; }
     dm_pcmout_start(out);
-    LOG("audren: render thread started (%d buffers in flight, paced by the output)", NBUF);
+    LOG("audren: render thread started (%d buffers in flight, paced by the output)", nbuf);
     while (atomic_load(&g_open)) {
         while (!nfree) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
             gbuf *b = dm_pcmout_released(out);
