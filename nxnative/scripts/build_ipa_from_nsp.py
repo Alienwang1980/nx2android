@@ -1370,7 +1370,9 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
     key = None if provisional or ALLOW_DAMAGED else fingerprint(('files', tool_files(repo)), ('files', profile_files(g)),
         *[x for r, m in zip(roms, mains) for x in (('files', [m]), ('tree', r), ('files', sorted((r.parent / 'glslc_capture').glob('*.glslc'))),
                                                    ('files', sorted((r.parent / 'ue_shaders').glob('*.ushaderbytecode'))))], *([('tree', aoc)] if aoc else []))
-    if key and pkg.is_dir() and (note := reused(kf, key)) is not None:
+    # A reused package carries no tables, and the shader step reads g.table('shader_map.tsv'): reuse only while the profile has them. A profile that ships none (an upstream profile) is seeded by the fresh split below; mem_profile copies the profile folder again on every run, so a rerun after the split would otherwise stop with no shader_map.tsv.
+    tables_ok = provisional or ALLOW_DAMAGED or all(g.table(n).is_file() for n in names)
+    if key and pkg.is_dir() and tables_ok and (note := reused(kf, key)) is not None:
         PROG.end(f'{note}, reused (inputs unchanged)'); return package_key(pkg)
     if oodle:   # the packs are decoded by the game's own Oodle in the Mac host (dm/host/hle_oodle.c)
         PROG.set(step="setting up the game's Oodle decoder"); env = dict(env, **oodle())
