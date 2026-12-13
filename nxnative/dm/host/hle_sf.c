@@ -17,7 +17,9 @@
 #define SF_MAX 64
 static struct { char name[16]; int used, domain; unsigned seen; } g_sf[SF_MAX];
 static pthread_mutex_t g_sf_mu = PTHREAD_MUTEX_INITIALIZER;
-static const char *const sf_served[] = {"olsc:u", "bt", "btm:u"};
+// friend:u: Tomb Raider: Definitive Edition 1.0.1 links its own friends client and aborts at boot when the connect is refused; every request answered with success and zeroed data reads
+// as "no friends online", which is what the cut nn::friends library says as well (hle_friends.c)
+static const char *const sf_served[] = {"olsc:u", "bt", "btm:u", "friend:u"};
 int svc_thread(int num, uint64_t *regs);
 
 static uint32_t sf_event(void) {
