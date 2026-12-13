@@ -1383,7 +1383,7 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         cap = sorted(captures.glob('*.bin')) if captures else []
         if cap: say(f'no shaders in the game files: the bundle comes from the {len(cap)} shaders captured on the device')
         else: raise BuildError('the shader split found no shaders in main or the RomFS: the game keeps them in a form shader_split.py does not read; locate them (docs/agents) and add a reader')
-    if provisional:   # a provisional profile takes the tables as they come
+    if provisional or not all(g.table(n).is_file() for n in names):   # a provisional profile, or one that ships no tables (an upstream profile's first local build: the repository holds README, game.tsv and the pso manifest only), takes the tables as they come
         for n in names: shutil.copyfile(tmp / 'tables' / n, g.table(n))
     else:
         # Data rows byte-identical to the profile's = the same game files the tables were built from; if not, stop (the profile's tables are left alone). Only data rows are compared: the header of Engage's profile tables was written by an older shader_split
