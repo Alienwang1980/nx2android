@@ -770,6 +770,11 @@ def derive_profile(g, pdir, ver, d, mods):
         if line.split(T, 1)[0] in ('build', 'package', 'shader_versions'):
             if not put: out += [row, f'package{T}{ver}', f'shader_versions{T}{ver}']; put = True
             continue
+        if line.split(T, 1)[0] == 'modules':
+            # the modules this version ships: another version's module (Absolum 1.1.1's subsdk2 is absent from 1.0.4) is not there to load, and the
+            # rewrite would read a file that does not exist
+            out.append(T.join(['modules', ' '.join(m for m in line.split(T)[1].split() if (d / 'ExeFS' / m).exists())]))
+            continue
         out.append(line)
     (pdir / 'game.tsv').write_text('\n'.join(out) + '\n', encoding='utf-8')
     return disp
