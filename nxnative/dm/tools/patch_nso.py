@@ -699,6 +699,36 @@ def jump_offsets_far_cmp(insl, j):
     t = [tb + struct.unpack_from('<i', IMG, tb + 4 * i)[0] for i in range(n)]
     fa, fb = insl[0].address, insl[-1].address + 4
     return t if all(fa <= x < fb and x % 4 == 0 for x in t) else None
+def jump_offsets_mask_cbz(insl, j):
+    """The offset-table form whose bounds check is "and + cbz" rather than cmp + b.hi, with the index inverted by mvn (The Hong Kong Massacre main+0xf20e00:
+    and w18,w17,#7; cbz w18,default; mvn w17,w17; and x17,x17,#7; ldrsw x17,[x9,x17,lsl #2]; add x18,x17,x9; br x18). The index is masked to 0..mask (the zero
+    test sends mask 0 to the default arm), so the table has mask+1 entries; the check is an and of the same register with the same mask, and a cbz tests its result
+    right after. Every target must be a 4-aligned instruction of this piece. Returns all targets, or None if not recognized"""
+    ctx = insl[max(0, j - 16):j]
+    add = next((p for p in reversed(ctx) if p.mnemonic == 'add' and re.fullmatch(r'x18, x\d+, x\d+', p.op_str)), None)
+    if not add: return None
+    _, t, rb = add.op_str.split(', ')
+    ld = next((p for p in reversed(ctx) if p.mnemonic == 'ldrsw' and re.fullmatch(rf'{t}, \[{rb}, x(\d+), lsl #2\]', p.op_str)), None)
+    if not ld: return None
+    idx = 'w' + re.fullmatch(rf'{t}, \[{rb}, x(\d+), lsl #2\]', ld.op_str).group(1)
+    k = ctx.index(ld); k_in = insl.index(ld); mask = None; check = False
+    for i in range(k - 1, -1, -1):
+        p = ctx[i]
+        if p.mnemonic != 'and': continue
+        m = re.fullmatch(rf'([wx]{idx[1:]}), ([wx]{idx[1:]}), #(0x[0-9a-f]+|\d+)', p.op_str)
+        if m and mask is None and m.group(2)[1:] == idx[1:]:   # the mask that bounds the loaded index
+            mask = int(m.group(3), 0); continue
+        m = re.fullmatch(rf'(w\d+), {idx}, #(0x[0-9a-f]+|\d+)', p.op_str)
+        if m and mask is not None and int(m.group(2), 0) == mask and i + 1 < len(ctx) and \
+           ctx[i + 1].mnemonic == 'cbz' and ctx[i + 1].op_str.split(', ')[0] == m.group(1):
+            check = True; break
+    if not check: return None
+    n = mask + 1
+    tb = table_base(insl, k_in, rb)
+    if tb is None or tb < 0 or tb + 4 * n > len(IMG): return None
+    t = [tb + struct.unpack_from('<i', IMG, tb + 4 * i)[0] for i in range(n)]
+    fa, fb = insl[0].address, insl[-1].address + 4
+    return t if all(fa <= x < fb and x % 4 == 0 for x in t) else None
 def table_base(insl, k, rb, far=False):
     """Address the table-base register rb holds at insl[k]: its writer chain before k must be add rb,rb,#lo after adrp rb (as in jump_offsets); None otherwise.
     The chain is searched 256 instructions back, or with far to the function's start, through no call when rb is caller-saved (capstone lists only x30 as a call's write; a call between
@@ -1008,6 +1038,7 @@ for pi, (fa, fb) in enumerate(funcs):
                 if not tgt and (far := jump_bytes_far(insl, j)): jumps[ins.address] = far; continue
                 if not tgt: tgt = jump_offsets(insl, j, copy_first=True, far_base=True)   # the index copied before the check (check_before_copy) or the base set far back, only where every other form failed
                 if not tgt: tgt = jump_offsets_far_cmp(insl, j)   # the bounds check more than 16 instructions before the load: MudRunner - American Wilds Edition, SDK 4
+                if not tgt: tgt = jump_offsets_mask_cbz(insl, j)   # the mask-and-zero-test check with an mvn-inverted index: The Hong Kong Massacre
                 if not tgt and tail_call_proven(insl, j): tailcalls.add(ins.address); continue   # the strict thunk / framed proofs, only where every other form failed (Ori, Warm Snow, Creature in the Well)
                 assert tgt, f'jump table {ins.address:x}'
                 tabjumps[ins.address] = tgt; continue
