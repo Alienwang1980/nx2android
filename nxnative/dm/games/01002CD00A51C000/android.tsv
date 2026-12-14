@@ -1,0 +1,15 @@
+# Baba Is You on Android (keys in docs/ARCHITECTURE.md "Game profiles on Android")
+# Multimedia Fusion 2 / MP2 Games runtime, Lua logic in RomFS, NVN, SDK 19.3.3, update 1.0.12 (v786432), 131 shaders in Assets.dat, all translated.
+# Built from the upstream nxnative profile as it is: no core changes, no shader changes.
+# Tested 2026-12-15 on an AYN Odin 2 (QCS8550, Adreno 740, Android 13), driven with DM_CTL: splash, title, opening, world map, level 01 entered and
+# Baba moved, save exported (Settings.txt, ba.ba, 0ba.ba, levels/world_data.txt) and reloaded from the title's Continue Playing to the world map.
+# 60 fps (frame p50 16.67 ms, 0 frames dropped), 0 [RED] lines, audio 0 underruns, footprint about 415-434 MiB.
+# Chinese: the NACP SupportedLanguageFlag lists no Chinese, so the porter refuses `-l zh-Hans` and the build uses `-l en-GB`; the RomFS ships
+# Data/Languages/lang_zhcn.txt and mergedsc.ttf, and MP2's runtime honors nn::oe::GetDesiredLanguage: DM_LANG=zh-Hans in the device env.txt
+# loads lang_zhcn (splash, title, menus, world map, hints in Simplified Chinese; the word tiles stay the English letter sprites).
+# DM_LANG (porter scope) and DM_PAD_LABEL=1 (debug scope, Xbox face-button labels) are not settable from android.tsv env rows: add them to the
+# device's env.txt after `porter install` (the data pack's env.txt overwrites it on reinstall).
+status	experimental
+tested	v786432 AYN Odin 2 (QCS8550, Adreno 740, Android 13)
+package	org.nx2a.t01002cd00a51c000
+orientation	landscape
