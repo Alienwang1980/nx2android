@@ -179,6 +179,36 @@ static void crash_gate(int sig) {
     if (none == me) _exit(128 + sig);
     for (;;) pause();
 }
+// DM_CRASH_TLSF=1: the crashing game's x21 held a TLSF pool object (Tomb Raider's Foundation Engine "Default Heap Allocator"); guest memory is
+// readable here, so census its free lists. The control block is at [pool+8]; the class sentinels are 16 bytes each at ctrl+0x40 (32 first-level
+// classes, 32 second-level each); a free block's size is at [block+8] (low bits are flags) and its next-free pointer at [block+0x10]. The total
+// free tells exhaustion from fragmentation, the largest block tells whether the failing size could ever fit
+static int crash_gword(uint64_t a, uint64_t *w) {
+    vm_size_t got = 0;
+    if (a < 0x100000000ull || (a & 7)) return 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8, (vm_address_t)w, &got) == KERN_SUCCESS && got == 8;
+}
+static void crash_tlsf(uint64_t pool) {
+    uint64_t ctrl, w;
+    if (!crash_gword(pool + 8, &ctrl)) { fprintf(stderr, "[dm] tlsf: %#llx+8 unreadable\n", (unsigned long long)pool); return; }
+    fprintf(stderr, "[dm] tlsf: pool %#llx ctrl %#llx words:", (unsigned long long)pool, (unsigned long long)ctrl);
+    for (int i = 0; i < 8; i++) { if (crash_gword(ctrl + 8 * i, &w)) fprintf(stderr, " %llx", (unsigned long long)w); else fputs(" ?", stderr); }
+    fputc('\n', stderr);
+    uint64_t total = 0, largest = 0; unsigned long n = 0, bad = 0;
+    for (int k = 0; k < 1024 && n < 200000; k++) {
+        uint64_t s = ctrl + 0x40 + 16ull * (unsigned)k, blk;
+        if (!crash_gword(s + 0x10, &blk)) { bad++; continue; }
+        for (int it = 0; blk != s && it < 4096 && n < 200000; it++) {
+            uint64_t sz, nx;
+            if (!crash_gword(blk + 8, &sz) || !crash_gword(blk + 0x10, &nx)) { bad++; break; }
+            sz &= ~0xfull; total += sz; n++;
+            if (sz > largest) largest = sz;
+            blk = nx;
+        }
+    }
+    fprintf(stderr, "[dm] tlsf: %lu free blocks, %.2f MB free, largest block %#llx (%.3f MB)%s\n",
+            n, total / 1048576.0, (unsigned long long)largest, largest / 1048576.0, bad ? " (some lists unreadable)" : "");
+}
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
@@ -210,7 +240,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     // What the registers point at: the first six words of each readable target (read with vm_read_overwrite, which fails instead of faulting); a word inside a module prints as a module offset, so an object's vtable names its class
     // x1 is printed whole (0x100 bytes): at an engine fatal (udf right after a vsnprintf) it holds the formatted message text, whose tail carries the numbers
     for (int i = 0; i < 29; i++) {
-        uint64_t a = DM_UC_SS(uc)->__x[i], w[32]; vm_size_t got = 0; size_t nw = i == 1 ? 32 : 6;
+        uint64_t a = DM_UC_SS(uc)->__x[i], w[32]; vm_size_t got = 0; size_t nw = i == 1 || i == 20 || i == 21 ? 32 : 6;
         if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, nw * 8, (vm_address_t)w, &got) != KERN_SUCCESS || got != nw * 8) {
             if (nw == 6) continue;
             nw = 6; got = 0;   // the long read failed: the six words are enough for a pointer
@@ -220,6 +250,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         for (size_t k = 0; k < nw; k++) off("", w[k]);
         fputc('\n', stderr);
     }
+    { const char *e = getenv("DM_CRASH_TLSF"); if (e && atoi(e)) crash_tlsf(DM_UC_SS(uc)->__x[21]); }   // (the census prints before the slower stack dumps)
     dm_backtrace(DM_UC_SS(uc)->__fp);
     // Stack words are read with vm_read_overwrite too: a host function the guest called runs on a stack of its own, and Super Mario Bros. Wonder's crash in
     // nvnBufferInitialize (issue #48) had sp 16 bytes below the top of it; the scan read past the top, faulted inside this handler, and its line came out empty
