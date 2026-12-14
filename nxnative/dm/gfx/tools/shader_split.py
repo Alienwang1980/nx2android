@@ -1097,12 +1097,21 @@ def raw_shaders(d, label, known=()):
     before itself (main+0x1548358 / +0x1548374, 0x324 bytes from the first). Compute code areas have no header (SDK 10), so the stage is glslc_stage's, and a headerless one is checked by its length only, never
     across a control section. known: the control sections the other readers took from this main (Celeste's MonoGame effect in main holds some outside any GLSLC output or BNSH file), left out.
     Of 25 mains on hand only that one has such control sections, so the tables of every other game stay as they were"""
+    def adjacent(c, start=0):   # the start of the headed code area of the control section's length that ends right at it, else None (seedds nxnative: Phyre's form; Tomb Raider: Definitive Edition's 99 main shaders)
+        nctl, n = struct.unpack_from('<I', d, c + 0x20)[0], struct.unpack_from('<I', d, c + 0x704)[0]
+        k = c - n
+        return k if n >= 0x80 and nctl >= 0x760 and c + nctl <= len(d) and k >= start and d[k:k + 4] in (GFX_MAGIC, CS_MAGIC) and CTL_MAGIC not in d[k:c] else None
     skip = []
     for m in re.finditer(b'\x91\x68\x86\x19', d):
         size = struct.unpack_from('<I', d, m.start() + 0x44)[0]
         if 0x760 < size <= len(d) - m.start(): skip.append((m.start(), m.start() + size))
     for m in re.finditer(b'BNSH\0\0\0\0', d): skip.append((m.start(), m.start() + struct.unpack_from('<I', d, m.start() + 0x1c)[0]))
-    ctls = [c for m in re.finditer(re.escape(CTL_MAGIC), d) if not (c := m.start()) & 3 and not any(a <= c < b for a, b in skip) and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] not in known]
+    ctls = []
+    for m in re.finditer(re.escape(CTL_MAGIC), d):
+        c = m.start()
+        if any(a <= c < b for a, b in skip) or c + 0x708 > len(d): continue
+        # an unaligned control section is taken only when a headed code area ends right at it (seedds nxnative)
+        if (not c & 3 or adjacent(c) is not None) and d[c:c + struct.unpack_from('<I', d, c + 0x20)[0]] not in known: ctls.append(c)
     if not ctls: return []
     rel, code_of, cset = rel_targets(d), {}, set(ctls)
     for s, c in rel.items():
@@ -1116,6 +1125,9 @@ def raw_shaders(d, label, known=()):
         for k in ([code_of[c]] if c in code_of else sorted((k for k in ((c + nctl + 15) & ~15, c - n) if k in built and c in built and near(k) < 0x400), key=near)):
             code = d[k:k + n]; st = glslc_stage(ctl, code) if k >= 0 and CTL_MAGIC not in code else None
             if st and not check(label, st, ctl, code): out.append((f'{label}#RAW@{c:#x}', st, ctl, code)); why = None; break
+        if why and c not in code_of and (k := adjacent(c)) is not None:   # nothing references it: the code area that ends right at it (header and exactly the control section's length)
+            code = d[k:c]; st = glslc_stage(ctl, code)
+            if st and not check(label, st, ctl, code): out.append((f'{label}#RAW@{c:#x}', st, ctl, code)); why = None
         if why: print(f'[RED] {label} control section @{c:#x}: {why}; left out', flush=True)
     return out
 
@@ -1705,7 +1717,7 @@ def ps_inputs(code):
     """Generic attributes a pixel shader reads: SPH words 6–13 are the input map, 8 bits for each of the 32 attributes (Ryujinx ShaderHeader.ImapTypes), non-zero = read; the translated MSL inputs are exactly user(locn<attribute>)"""
     return {i for i in range(32) if struct.unpack_from('<I', code, 0x30 + 4 * (6 + (i >> 2)))[0] >> ((i & 3) * 8) & 0xff}
 
-SINGLE_STAGE = ('#GLSLC@', '#TFXO@', '#ZLIB@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#OCT@', '#SHDR#')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#GLSLC@', '#TFXO@', '#ZLIB@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TIGER@', '#OCT@', '#SHDR#')   # sources whose every shader is a program of one stage: GLSLC outputs, Foundation Engine Tiger libraries, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); and control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs
@@ -2114,6 +2126,17 @@ def scan_file(args):
     stem, ext = os.path.splitext(path)
     if ext in ('.data', '.patch', '.debug', '.nxpc') and os.path.exists(stem + '.dict'): return rel, {}, set(), {}   # read through its Next Level Games index (nlg_shaders)
     with open(path, 'rb') as f: head = f.read(16)
+    if ext.lower() == '.tiger':   # Foundation Engine Tiger archives: the shader libraries the TAFS index in part zero points to (tiger.py, from seedds nxnative)
+        from tiger import shader_sections
+        sections = shader_sections(path, '/' + rel)
+        if sections is not None:
+            found = []
+            for where, ctl, code in sections:
+                st = glslc_stage(ctl, code)
+                why = check(where, st, ctl, code) if st else 'unknown NVN stage'
+                if why: red(f'{where}: {why}')
+                found.append((where, st, ctl, code))
+            return rel, uniq_keys(found), set(), {}
     if head[:4] == b'\xc1\x83\x2a\x9e':
         import ue3
         cache = path.replace(os.sep + 'RomFS' + os.sep, os.sep + 'ue3_shader_cache' + os.sep, 1)
