@@ -17,8 +17,9 @@
 #define SF_MAX 64
 static struct { char name[16]; int used, domain; unsigned seen; } g_sf[SF_MAX];
 static pthread_mutex_t g_sf_mu = PTHREAD_MUTEX_INITIALIZER;
-// friend:u: Tomb Raider: Definitive Edition 1.0.1 links its own friends client and aborts at boot when the connect is refused; every request answered with success and zeroed data reads
-// as "no friends online", which is what the cut nn::friends library says as well (hle_friends.c)
+// friend:u: Tomb Raider: Definitive Edition 1.0.1 links its own friends client and aborts at boot when the connect is refused. Its IServiceCreator's three commands each hand out
+// a domain object (IFriendService and the two session services, CreateFriendService first), and every command on those objects succeeds with zeroed outputs, which reads as
+// "no friends online", like the cut nn::friends library (hle_friends.c)
 static const char *const sf_served[] = {"olsc:u", "bt", "btm:u", "friend:u"};
 int svc_thread(int num, uint64_t *regs);
 
@@ -115,6 +116,11 @@ HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request 
             break;   // scans/registrations succeed; enumeration returns zero entries and lookups return false
         default: result = RES_FAIL; break;   // cannot connect, pair or configure a device that is absent
         }
+    } else if (!strcmp(g_sf[i].name, "friend:u") && (!dom || obj == 1)) {
+        if (dom && cmd <= 2) child = 2 + cmd;   // IServiceCreator: CreateFriendService / CreateNotificationService / CreateDaemonSuspendSessionService → a domain object each
+        else result = RES_FAIL;
+    } else if (!strcmp(g_sf[i].name, "friend:u") && dom && obj >= 2) {
+        // the friend, notification and daemon-suspend services: success, zeroed outputs (empty friend list, no notifications)
     }
     if (first || trace) LOG("sf: %s object %u command %u (%u data words in): result %#x, handle %#x, child %u", g_sf[i].name, obj, cmd, ndw, result, handle, child);
     // The response: no special header and no descriptors, so the data words start at +8 and the CMIF part at +0x10; everything after the headers up to the buffer's end reads as zero
