@@ -208,11 +208,16 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     fprintf(stderr, "\n");
     for (int i = 0; i < g_nnote_hook; i++) g_note_hook[i]();   // (before the long dumps below: the most useful lines come first)
     // What the registers point at: the first six words of each readable target (read with vm_read_overwrite, which fails instead of faulting); a word inside a module prints as a module offset, so an object's vtable names its class
+    // x1 is printed whole (0x100 bytes): at an engine fatal (udf right after a vsnprintf) it holds the formatted message text, whose tail carries the numbers
     for (int i = 0; i < 29; i++) {
-        uint64_t a = DM_UC_SS(uc)->__x[i], w[6]; vm_size_t got = 0;
-        if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) continue;
+        uint64_t a = DM_UC_SS(uc)->__x[i], w[32]; vm_size_t got = 0; size_t nw = i == 1 ? 32 : 6;
+        if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, nw * 8, (vm_address_t)w, &got) != KERN_SUCCESS || got != nw * 8) {
+            if (nw == 6) continue;
+            nw = 6; got = 0;   // the long read failed: the six words are enough for a pointer
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, nw * 8, (vm_address_t)w, &got) != KERN_SUCCESS || got != nw * 8) continue;
+        }
         fprintf(stderr, "[dm] *x%d:", i);
-        for (int k = 0; k < 6; k++) off("", w[k]);
+        for (size_t k = 0; k < nw; k++) off("", w[k]);
         fputc('\n', stderr);
     }
     dm_backtrace(DM_UC_SS(uc)->__fp);

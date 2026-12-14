@@ -19,7 +19,10 @@ zip_store	.bik:.bk2:.nro:.tiger:.metallib
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000
-app_pool	0xCD500000
+# 1.0.1 on Android: at the level load the engine's Default Heap Allocator ran its whole 3220 MiB arena dry (a 16 MiB block failed
+# with 312 pools made / 168 dropped, 2304 MB live) — the host retains more than the console does at the same point. 4032 MiB,
+# still below 4 GiB for the game's 32-bit size fields; the NPDM's 3285 MiB is the console's pool, put it back once the retention is understood.
+app_pool	0xFC000000
 sys_resource	0x5000000
 
 # The renderer sets NVN depth to near = 0 when it initializes the device.
