@@ -16,7 +16,7 @@ static ssize_t fake_pwrite(int fd, const void *buf, size_t n, off_t off);
 #undef pwrite
 ssize_t pwrite(int, const void *, size_t, off_t);
 
-struct dm_flags g_flag; uint64_t g_t0_ns; uint64_t now_ns(void) { return 0; }   // stubs for log timestamps and the read path (not used by the write path)
+struct dm_flags g_flag; uint64_t g_t0_ns; uint64_t now_ns(void) { return 0; } double dm_log_elapsed(void) { return 0; }   // stubs for log timestamps and the read path (not used by the write path)
 void dm_guest_write_prepare(void *a, size_t n) { (void)a; (void)n; }
 extern int g_nfail, g_lasterr;                                        // front-end notification count (the strong implementation in t_fs_stub.c replaces the weak one in hle_fs.c)
 static int g_mode, g_calls;                   // 0 write normally; 1 always return 0; 2 write only 3 bytes the first time
@@ -48,9 +48,26 @@ int main(void) {
     snprintf(rom, sizeof rom, "%s/rom", root); snprintf(overlay, sizeof overlay, "%s/overlay", root); snprintf(rdata, sizeof rdata, "%s/data", rom); snprintf(odata, sizeof odata, "%s/data", overlay);
     mkdir(rom, 0755); mkdir(overlay, 0755); mkdir(rdata, 0755); mkdir(odata, 0755);
     snprintf(fn, sizeof fn, "%s/same", rdata); put(fn, "base"); snprintf(fn, sizeof fn, "%s/same", odata); put(fn, "overlay"); snprintf(fn, sizeof fn, "%s/base", rdata); put(fn, "only-base"); snprintf(fn, sizeof fn, "%s/over", odata); put(fn, "only-overlay");
+    // Directory listings come back in guest-name order, not the host file system's order (the engine's archive order follows the listing)
+    char sdir[1100], spath[1300];
+    snprintf(sdir, sizeof sdir, "%s/sorted", rom); mkdir(sdir, 0755);
+    const char *snames[] = { "zeta", "alpha", "mid", "beta" };
+    for (int i = 0; i < 4; i++) { snprintf(spath, sizeof spath, "%s/%s", sdir, snames[i]); put(spath, snames[i]); }
     setenv("DM_ROMFS", rom, 1); setenv("DM_ROMFS_OVERLAY", overlay, 1); CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK, "mount RomFS with two layers (base + overlay)");
     CHECK(read_fs("rom:/data/same", got, sizeof got) && !strcmp(got, "overlay"), "the overlay file wins"); CHECK(read_fs("rom:/data/base", got, sizeof got) && !strcmp(got, "only-base"), "falls back to the base when the overlay lacks the file");
     uint64_t rh; CHECK(h_fs_OpenFile(&rh, "rom:/data/same", MODE_WRITE) == RES_FAIL, "the two-layer mount refuses writes");
+    uint64_t dh; DirectoryEntry de[2], dn[2]; int64_t d1 = 0, d2 = 0;
+    CHECK(h_fs_OpenDirectory(&dh, "rom:/sorted", DIRMODE_FILE) == RES_OK, "open sorted RomFS directory");
+    h_fs_ReadDirectory(&d1, de, dh, 2); h_fs_ReadDirectory(&d2, dn, dh, 2); h_fs_CloseDirectory(dh);
+    CHECK(d1 == 2 && d2 == 2 && !strcmp(de[0].name, "alpha") && !strcmp(de[1].name, "beta") && !strcmp(dn[0].name, "mid") && !strcmp(dn[1].name, "zeta"),
+          "directory entries sorted by guest name across reads (got %lld/%lld: %s %s %s %s)", (long long)d1, (long long)d2, de[0].name, de[1].name, dn[0].name, dn[1].name);
+    unsetenv("DM_ROMFS_OVERLAY"); g_nmnt = 0;
+    CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK, "remount the RomFS without overlay");
+    d1 = d2 = 0;
+    CHECK(h_fs_OpenDirectory(&dh, "rom:/sorted", DIRMODE_FILE) == RES_OK, "open sorted RomFS directory (no overlay)");
+    h_fs_ReadDirectory(&d1, de, dh, 2); h_fs_ReadDirectory(&d2, dn, dh, 2); h_fs_CloseDirectory(dh);
+    CHECK(d1 == 2 && d2 == 2 && !strcmp(de[0].name, "alpha") && !strcmp(de[1].name, "beta") && !strcmp(dn[0].name, "mid") && !strcmp(dn[1].name, "zeta"),
+          "directory entries sorted by guest name across reads, no overlay (got %lld/%lld: %s %s %s %s)", (long long)d1, (long long)d2, de[0].name, de[1].name, dn[0].name, dn[1].name);
     g_nmnt = 0;
     snprintf(save, sizeof save, "%s/save", root); snprintf(work, sizeof work, "%s.work", save);
     mkdir(save, 0755); snprintf(p, sizeof p, "%s/a", save); put(p, "old");

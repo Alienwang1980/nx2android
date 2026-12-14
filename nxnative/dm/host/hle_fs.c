@@ -876,6 +876,24 @@ HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → 
 
 // ---------- Directories ----------
 typedef struct { DIR *d; char path[1024]; DIR *od; char opath[1024]; DirectoryEntry *snap; int64_t nsnap, psnap; int mode, ro; } dirh_t;   // ro: on a read-only mount (packed files only there)
+// Directory order must not depend on the host file system: the engine's archive order follows the listing (Tomb Raider: an APFS directory's hash order beside Android's name order put the Spanish archive in place of the main one), so listings are served sorted by guest name.
+static int dir_entry_cmp(const void *a, const void *b) { return strcmp(((const DirectoryEntry *)a)->name, ((const DirectoryEntry *)b)->name); }
+static Result dir_snapshot_host(dirh_t *h) {   // the whole directory once, sorted; psnap 0
+    int dfd = dirfd(h->d); DirectoryEntry *ents = NULL; int64_t n = 0, cap = 0; struct dirent *e;
+    while ((e = readdir(h->d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        // a directory's type comes from d_type without stat; files need a size, taken with fstatat relative to the directory fd (following links, like the old stat)
+        struct stat st; int isdir;
+        if (e->d_type == DT_DIR) isdir = 1;
+        else { if (fstatat(dfd, e->d_name, &st, 0)) continue; isdir = S_ISDIR(st.st_mode); if (h->ro) zf_size(dfd, e->d_name, &st); }   // packed files exist only on read-only mounts, as OpenFile reads them
+        if (n == cap) { cap = cap ? cap * 2 : 64; DirectoryEntry *p = realloc(ents, (size_t)cap * sizeof *p); if (!p) { free(ents); die("directory snapshot allocation failed"); } ents = p; }
+        DirectoryEntry *o = &ents[n]; memset(o, 0, sizeof *o);
+        if (!guest_name(h->path, e->d_name, o->name, sizeof o->name)) { char c[1280]; snprintf(c, sizeof c, "%s/%s", h->path, e->d_name); Result r = err_res("directory name", c); free(ents); return r; }
+        o->type = isdir ? ENT_DIR : ENT_FILE; o->size = isdir ? 0 : st.st_size; n++;
+    }
+    if (n > 1) qsort(ents, (size_t)n, sizeof *ents, dir_entry_cmp);
+    h->snap = ents; h->nsnap = n; h->psnap = 0; return RES_OK;
+}
 static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
     char *roots = strdup(m->overlay);
     char (*names)[0x301] = calloc(2048, sizeof *names);
@@ -907,6 +925,7 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
         struct stat st;
         if (!stat(resolved, &st)) { if (m->ro) zf_size(AT_FDCWD, resolved, &st); h->snap[j].type = S_ISDIR(st.st_mode) ? ENT_DIR : ENT_FILE; h->snap[j].size = S_ISDIR(st.st_mode) ? 0 : st.st_size; }
     }
+    if (nn > 1) qsort(h->snap, (size_t)nn, sizeof *h->snap, dir_entry_cmp);
     free(resolved); free(rel); free(guest); free(parent); free(all); free(names); free(roots);
 }
 HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) {
@@ -923,20 +942,9 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
 }
 HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", "fsp-srv → readdir(3)", Result, h_fs_ReadDirectory, int64_t *count, DirectoryEntry *ents, uint64_t hh, int64_t max) {
     if (!hh) { *count = 0; return RES_FAIL; }
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
-    if (h->snap) { while (n < max && h->psnap < h->nsnap) { DirectoryEntry *src = &h->snap[h->psnap++]; if (!(h->mode & (src->type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE))) continue; ents[n++] = *src; } *count = n; return RES_OK; }
-    int dfd = dirfd(h->d);
-    while (n < max && (e = readdir(h->d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        // a directory's type comes from d_type without stat; files need a size, taken with fstatat relative to the directory fd (following links, like the old stat)
-        struct stat st; int isdir;
-        if (e->d_type == DT_DIR) isdir = 1;
-        else { if (fstatat(dfd, e->d_name, &st, 0)) continue; isdir = S_ISDIR(st.st_mode); if (h->ro) zf_size(dfd, e->d_name, &st); }   // packed files exist only on read-only mounts, as OpenFile reads them
-        if (!(h->mode & (isdir ? DIRMODE_DIR : DIRMODE_FILE))) continue;
-        DirectoryEntry *o = &ents[n++]; memset(o, 0, sizeof *o);
-        if (!guest_name(h->path, e->d_name, o->name, sizeof o->name)) { char c[1280]; snprintf(c, sizeof c, "%s/%s", h->path, e->d_name); *count = n - 1; return err_res("directory name", c); }
-        o->type = isdir ? ENT_DIR : ENT_FILE; o->size = isdir ? 0 : st.st_size;
-    }
+    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0;
+    if (!h->snap) { Result r = dir_snapshot_host(h); if (r) { *count = 0; return r; } }
+    while (n < max && h->psnap < h->nsnap) { DirectoryEntry *src = &h->snap[h->psnap++]; if (!(h->mode & (src->type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE))) continue; ents[n++] = *src; }
     *count = n; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → closedir(3)", void, h_fs_CloseDirectory, uint64_t hh) {
