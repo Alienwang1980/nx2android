@@ -33,3 +33,11 @@ shader_note	Tomb Raider: Definitive Edition shaders
 # The game steps by elapsed time. The host can pace its presents at 60 fps.
 fps_target	60
 present_interval	display
+
+# ---- Textures ----
+# 1.0.1 fills its textures from the CPU in CPU-uncached pools (flags 0xe2: CPU_UNCACHED | GPU_CACHED | SHADER_CODE | COMPRESSIBLE) with no flush. The compressed ones (ASTC) already upload
+# from their storage at first use; the uncompressed ones did not (a 2D texture has no first-use upload without DM_NVN_CPU_TEX2D_FIRST_USE), and their data is there when
+# nvnTextureInitialize is called. tex_cpu_uncached takes data at creation in such pools (gfx_vk_tex.c, hle_nvn.c; as Cardfight!! Vanguard Dear Days 2): before it, prompt bars showed no
+# text (other uncompressed textures, character and effect ones, read zeros the same way); with it, a 512x512 RGBA8 and a 1024x1024 RGBA8 (11 levels) texture upload from memory and the
+# prompts show their text
+tex_cpu_uncached	on
